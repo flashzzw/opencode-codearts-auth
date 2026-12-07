@@ -3401,6 +3401,7 @@ const oaRatesBody = () => ({
     { model_name: "kimi-k3", cost_coefficient: 1 },
     { model_name: "deepseek-v4.1-flash-0930", cost_coefficient: 1.5 },
     { model_name: "deepseek-v4.1-flash-1017", cost_coefficient: 0.1 },
+    { model_name: "deepseek-v4-pro", cost_coefficient: 1.2 },
     { model_name: "glm-5", cost_coefficient: 0.5 },
   ],
 })
@@ -3915,18 +3916,26 @@ test("models are the billable list: the multiplier is trimmed, and an id that al
   await plugin.config(cfg)
   const models = await plugin.provider.models(cfg.provider.officeace, { auth: record })
 
-  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-0930", "glm-5.3", "kimi-k3"])
+  assert.deepEqual(Object.keys(models).sort(), [
+    "deepseek-v4.1-flash-0930",
+    "deepseek-v4.1-flash-1017",
+    "glm-5.3",
+    "kimi-k3",
+  ])
   // the name the vendor sent carries a trailing newline; the rate is trimmed too
   assert.equal(models["kimi-k3"].name, "Kimi-K3")
   assert.equal(models["glm-5.3"].name, "GLM-5.3 · x0.18")
   assert.equal(models["deepseek-v4.1-flash-0930"].name, "DeepSeek-V4.1-Flash · x1.5")
+  assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek-V4.1-Flash-1017 · x0.1")
   // magpie's own rate: the billable list's cost_coefficient, not only the name
   assert.equal(models["glm-5.3"].rate, 0.18)
   assert.equal(models["kimi-k3"].rate, 1)
   assert.equal(models["deepseek-v4.1-flash-0930"].rate, 1.5)
+  assert.equal(models["deepseek-v4.1-flash-1017"].rate, 0.1)
   assert.equal(models["glm-5.3"].api.url, "https://api.modelarts-maas.com/v2")
   assert.equal(models["glm-5.3"].limit.context, 1_000_000)
-  // the registry's un-callable placeholders are gone even though the rates list has one
+  // deepseek-v4.1-flash-1017 is no longer blocked; the remaining placeholders still are, even when in rates
+  assert.equal(oa.OA_UNAVAILABLE_IDS.has("deepseek-v4.1-flash-1017"), false)
   for (const id of oa.OA_UNAVAILABLE_IDS) assert.equal(models[id], undefined)
   // the catalog was read with the account's own Basic pair
   const catalogCall = seen.find((c) => c.url.endsWith("/v2/models"))
@@ -3951,7 +3960,12 @@ test("a failed rates read keeps the last good table; one that never read it fall
   await plugin.config(cfg)
 
   const before = await plugin.provider.models(cfg.provider.officeace, { auth: first.record })
-  assert.deepEqual(Object.keys(before).sort(), ["deepseek-v4.1-flash-0930", "glm-5.3", "kimi-k3"])
+  assert.deepEqual(Object.keys(before).sort(), [
+    "deepseek-v4.1-flash-0930",
+    "deepseek-v4.1-flash-1017",
+    "glm-5.3",
+    "kimi-k3",
+  ])
   // the rates endpoint goes down: the last table stands. An empty one would put
   // the registry's un-callable ids back in front of the user.
   ratesDown = true
@@ -3969,7 +3983,7 @@ test("a failed rates read keeps the last good table; one that never read it fall
   const cfg2 = { provider: {} }
   await other.config(cfg2)
   const fallback = await other.provider.models(cfg2.provider.officeace, { auth: fresh.record })
-  assert.deepEqual(Object.keys(fallback).sort(), ["glm-5.3", "kimi-k3"])
+  assert.deepEqual(Object.keys(fallback).sort(), ["deepseek-v4.1-flash-1017", "glm-5.3", "kimi-k3"])
   for (const id of Object.keys(fallback)) assert.ok(Object.hasOwn(oa.OA_FALLBACK_MODELS, id))
   // with no table to keep, a failed read was tried a second time
   assert.ok(downSeen.filter((c) => c.url.includes("/v1/model-token-rates")).length >= 2)
@@ -3988,18 +4002,25 @@ test("a rates read that fails once at start-up is tried again, and the account g
   })
   // one read, as the catalog makes it: the blip is tried again inside it
   const rates = await oa.fetchOfficeAceTokenRates(oa.officeAceCredentialOf(record), fetcher)
-  assert.equal(rates.size, 5)
+  assert.equal(rates.size, 6)
   assert.equal(ratesCalls, 2)
   // and the listing that follows is the account's own, from the table now held
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const cfg = { provider: {} }
   await plugin.config(cfg)
   const models = await plugin.provider.models(cfg.provider.officeace, { auth: record })
-  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-0930", "glm-5.3", "kimi-k3"])
+  assert.deepEqual(Object.keys(models).sort(), [
+    "deepseek-v4.1-flash-0930",
+    "deepseek-v4.1-flash-1017",
+    "glm-5.3",
+    "kimi-k3",
+  ])
   assert.equal(ratesCalls, 2)
 })
 
 test("the fallback list holds no id OfficeAce has dropped (#1197)", () => {
+  assert.equal(Object.hasOwn(oa.OA_FALLBACK_MODELS, "deepseek-v4.1-flash-1017"), true)
+  assert.equal(oa.OA_UNAVAILABLE_IDS.has("deepseek-v4.1-flash-1017"), false)
   for (const id of ["deepseek-v4", "deepseek-v4.1", "qwen3-30b", "qwen3-32b", "kimi-k2.6", "pangu-2.0-pro", "pangu-2.0-flash"]) {
     assert.equal(Object.hasOwn(oa.OA_FALLBACK_MODELS, id), false, id)
   }

@@ -4388,6 +4388,7 @@ const OA_FALLBACK_MODELS = {
   "glm-5.2": { name: "GLM-5.2", context: 1_000_000, output: 128_000 },
   "glm-5.1": { name: "GLM-5.1", context: 1_000_000, output: 128_000 },
   "deepseek-v4.1-flash": { name: "DeepSeek-V4.1-Flash", context: 1_000_000, output: 128_000 },
+  "deepseek-v4.1-flash-1017": { name: "DeepSeek-V4.1-Flash-1017", context: 1_000_000, output: 128_000 },
   "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731", context: 1_000_000, output: 128_000 },
   "kimi-k3": { name: "Kimi-K3", context: 1_000_000, output: 128_000 },
   "kimi-k3.1-pro-highspeed": { name: "Kimi-K3.1-Pro-HighSpeed", context: 1_000_000, output: 128_000 },
@@ -4396,11 +4397,9 @@ const OA_FALLBACK_MODELS = {
 
 /**
  * Registry ids that answer `404 ModelArts.81009 Invalid model` on chat whatever
- * the headers (measured; `deepseek-v4.1-flash-1017` stays 404 even with
- * `maas_type: benefit`). Never listed, whatever the catalog says.
+ * the headers. Never listed, whatever the catalog says.
  */
 const OA_UNAVAILABLE_IDS = new Set([
-  "deepseek-v4.1-flash-1017",
   "deepseek-v4.1-flash-bnt",
   "deepseek-v4-pro",
 ])
