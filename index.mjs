@@ -522,9 +522,9 @@ function keyPairFromStoredJwk(jwk) {
 }
 
 /** Sign a `dpop+jwt` proof (htm=method, htu=URL) with the DPoP private key. */
-async function signDpopJws(keyPair, htm, htu) {
+async function signDpopJws(keyPair, htm, htu, nowMs = Date.now()) {
   const header = { alg: "ES256", typ: "dpop+jwt", jwk: keyPair.publicKeyJwk }
-  const payload = { htm, htu, iat: Math.floor(Date.now() / 1000), jti: randomHex(32) }
+  const payload = { htm, htu, iat: Math.floor(nowMs / 1000), jti: randomHex(32) }
   const signingInput = `${b64url(utf8(JSON.stringify(header)))}.${b64url(utf8(JSON.stringify(payload)))}`
   const key = await subtle().importKey(
     "jwk", keyPair.privateKeyJwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"],
@@ -787,36 +787,95 @@ function expiresFromCredential(cred) {
   return Date.now() + 86_400_000
 }
 
+/** Server clock offset (serverMs - localMs) from an HTTP `Date` header, or null. */
+function readServerClockOffsetMs(response, nowMs = Date.now()) {
+  const header = response?.headers?.get?.("date")
+  if (!header) return null
+  const serverMs = Date.parse(header)
+  return Number.isFinite(serverMs) ? serverMs - nowMs : null
+}
+
+/** Persist only meaningful clock drift (>= 1s); Date headers have 1-second resolution. */
+function normalizeClockOffsetMs(offsetMs) {
+  return typeof offsetMs === "number" && Number.isFinite(offsetMs) && Math.abs(offsetMs) >= 1000
+    ? Math.round(offsetMs)
+    : undefined
+}
+
+/**
+ * `STS5.1804` ("invalid DPoP proof", e.g. issued in the future when the local
+ * clock is ahead): transient clock skew, never a dead refresh token.
+ */
+function isDpopClockSkewError(data, text = "") {
+  const code = firstOf(data?.error_code, data?.errorCode)
+  if (code === "STS5.1804") return true
+  const combined = `${code} ${firstOf(data?.error_msg, data?.error_description, data?.error)} ${text ?? ""}`
+  return /STS5\.1804|DPoP\s+proof.*(future|expired|clock|iat)/i.test(combined)
+}
+
 /** POST the STS token endpoint with a DPoP proof; `label` is the card that asked. */
-async function requestToken(body, keyPair, fetcher, label = "CodeArts") {
-  const dpop = await signDpopJws(keyPair, "POST", STS_TOKEN_ENDPOINT)
-  let response
-  try {
-    response = await fetcher(STS_TOKEN_ENDPOINT, {
-      method: "POST",
-      headers: { DPoP: dpop, "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams(body).toString(),
-      // A 307/308 would send the refresh token and verifier on with the body.
-      redirect: "error",
-      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
-    })
-  } catch (e) {
-    throw new Error(`${label} token request network error: ${String(e)}`)
+async function requestToken(body, keyPair, fetcher, label = "CodeArts", opts = {}) {
+  const encodedBody = new URLSearchParams(body).toString()
+  const sendOnce = async (offsetMs) => {
+    const alignedNowMs = Date.now() + (typeof offsetMs === "number" && Number.isFinite(offsetMs) ? offsetMs : 0)
+    const dpop = await signDpopJws(keyPair, "POST", STS_TOKEN_ENDPOINT, alignedNowMs)
+    const headers = {
+      DPoP: dpop,
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...(opts?.userAgent ? { "User-Agent": opts.userAgent } : {}),
+    }
+    let response
+    try {
+      response = await fetcher(STS_TOKEN_ENDPOINT, {
+        method: "POST",
+        headers,
+        body: encodedBody,
+        // A 307/308 would send the refresh token and verifier on with the body.
+        redirect: "error",
+        signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+      })
+    } catch (e) {
+      throw new Error(`${label} token request network error: ${String(e)}`)
+    }
+    const rawText = await response.text().catch(() => "")
+    const data = safeJson(rawText)
+    return { response, data, rawText, serverOffsetMs: readServerClockOffsetMs(response) }
   }
-  let data = null
-  try {
-    data = await response.json()
-  } catch {
-    data = null
+
+  let clockOffsetMs = typeof opts?.clockOffsetMs === "number" && Number.isFinite(opts.clockOffsetMs)
+    ? opts.clockOffsetMs
+    : undefined
+  let attempt = await sendOnce(clockOffsetMs)
+
+  // Self-heal STS5.1804 once by aligning DPoP `iat` with the server's Date header
+  // (matches OfficeAce desktop `huawei-oauth.ts` refreshPrincipal/exchangeCode).
+  if ((!attempt.response.ok || !attempt.data?.credentials) && isDpopClockSkewError(attempt.data, attempt.rawText)) {
+    const serverOffset = attempt.serverOffsetMs
+    if (serverOffset !== null && serverOffset !== clockOffsetMs) {
+      clockOffsetMs = serverOffset
+      attempt = await sendOnce(clockOffsetMs)
+    }
   }
+
+  const { response, data, rawText, serverOffsetMs } = attempt
   if (!response.ok || !data?.credentials) {
-    const message = `${label} token request failed: ${response.status}${data ? ` ${JSON.stringify(data)}` : ""}`
-    // Only refresh_token invalidation is terminal; a transient DPoP rejection
-    // must not permanently mark the account.
-    if (data?.error === "invalid_grant" || isDeadRefreshToken(message)) {
-      throw Object.assign(new Error(message), { signIn: "expired" })
+    const clockSkew = isDpopClockSkewError(data, rawText)
+    const detail = data ? ` ${JSON.stringify(data)}` : (rawText ? ` ${rawText.slice(0, 200)}` : "")
+    const message = `${label} token request failed: ${response.status}${detail}`
+    // Only refresh_token invalidation is terminal; a DPoP clock-skew rejection
+    // (`STS5.1804`) must never permanently mark the account.
+    if (!clockSkew && (data?.error === "invalid_grant" || isDeadRefreshToken(message))) {
+      const errorCode = firstOf(data?.error_code, data?.errorCode, data?.error)
+      throw Object.assign(new Error(message), { signIn: "expired", ...(errorCode ? { errorCode } : {}) })
+    }
+    if (clockSkew) {
+      throw Object.assign(new Error(message), { errorCode: "STS5.1804", clockSkew: true })
     }
     throw new Error(message)
+  }
+
+  if (typeof opts?.onClockOffset === "function" && serverOffsetMs !== null) {
+    opts.onClockOffset(normalizeClockOffsetMs(serverOffsetMs))
   }
   return data
 }
@@ -899,13 +958,13 @@ function exchangeAuthorizationCode(code, codeVerifier, port, keyPair, fetcher, l
   }, keyPair, fetcher, label)
 }
 
-function exchangeRefreshToken(refreshToken, codeVerifier, keyPair, fetcher) {
+function exchangeRefreshToken(refreshToken, codeVerifier, keyPair, fetcher, opts) {
   return requestToken({
     client_id: CLIENT_ID,
     code_verifier: codeVerifier,
     grant_type: GRANT_REFRESH_TOKEN,
     refresh_token: refreshToken,
-  }, keyPair, fetcher)
+  }, keyPair, fetcher, "CodeArts", opts)
 }
 
 /** Refresh a stored credential, reusing its verifier + DPoP private key. */
@@ -920,13 +979,20 @@ async function refreshCredential(cred, fetcher) {
     )
   }
   const keyPair = keyPairFromStoredJwk(cred.dpop_private_key_jwk)
-  const token = await exchangeRefreshToken(refreshToken, cred.code_verifier, keyPair, fetcher)
+  let nextClockOffset = cred.clock_offset_ms
+  const token = await exchangeRefreshToken(refreshToken, cred.code_verifier, keyPair, fetcher, {
+    clockOffsetMs: cred.clock_offset_ms,
+    onClockOffset: (offset) => { nextClockOffset = offset },
+  })
   const next = credentialFromTokenResponse(token, cred.code_verifier, keyPair)
   if (!next.refresh_token) next.refresh_token = refreshToken
   // Preserve non-rotating identity fields a legacy login may have carried, and
   // the session id: it belongs to the account, not to the token.
   for (const k of ["domain_id", "user_id", "user_name", "session_id", "station"]) {
     if (cred[k]) next[k] = cred[k]
+  }
+  if (typeof nextClockOffset === "number" && Number.isFinite(nextClockOffset)) {
+    next.clock_offset_ms = nextClockOffset
   }
   return next
 }
@@ -3783,30 +3849,25 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
             // The card's name is the phone (one read away, best effort:
             // a failed read still signs in), shown through usage's
             // `user`; the credential carries it as `user_phone`.
+            // CodeArts sign-in never touches OfficeAce's CLAW permission endpoint,
+            // so signing in to CodeArts cannot rotate or disturb an OfficeAce MaaS pair.
             const identified = mainland ? { ...cred, ...(await accountPhoneField(cred, fetcher)) } : cred
-            // The MaaS pair OfficeAce needs is read once here (best effort:
-            // an account that never opened MaaS signs in all the same), and
-            // kept on this credential too, so a later rotation of this
-            // record hands the other one a credential that still has it.
-            const withMaas = mainland ? await withOfficeAceMaas(identified, fetcher) : identified
-            const identity = accountIdentityOf(withMaas)
+            const identity = accountIdentityOf(identified)
+            if (identity.id) noteProviderAccount(PROVIDER, identity.id)
             // `accountId` is the account's identity — the URN, as main
             // gives it — so a re-sign-in replaces the account instead of
             // adding a `codearts#xxxxxx`; `uid` is that same URN.
-            const record = {
+            // Returned directly to the host for single-point persistence:
+            // never call `client.auth.set` here, or a different slot key could
+            // store a duplicate copy of the one-time refresh token.
+            return {
               type: "success",
-              access: JSON.stringify(withMaas),
+              access: JSON.stringify(identified),
               refresh: cred.refresh_token,
               expires: outcome.expires,
               accountId: identity.id,
               ...(identity.id ? { uid: identity.id } : {}),
             }
-            // This sign-in writes this card's record only. A Huawei Cloud
-            // refresh token is spent once, so two records holding one
-            // token would sign each other out; the other card has its own
-            // sign-in and its own token.
-            await writeProviderRecord(client, PROVIDER, withMaas)
-            return record
           } catch (e) {
             return { type: "failed", error: e?.message ?? String(e) }
           } finally {
@@ -4216,6 +4277,7 @@ export const _internal = {
   credentialFromTokenResponse, credentialOf, expiresFromCredential, accountIdentityOf, accountSessionIds,
   profileOf, looksLikeIdentifier, maskPhone, fetchAccountPhone, accountPhoneField, IAM_HOST, IAM_USER_URL,
   requestToken, exchangeAuthorizationCode, exchangeRefreshToken, refreshCredential,
+  readServerClockOffsetMs, normalizeClockOffsetMs, isDpopClockSkewError,
   isDeadRefreshToken, isPermanentRefreshFailure, nearExpiry, persistCredential,
   buildOAuthLoginUrl, buildPortalLoginResultUrl,
   startOAuthCallbackServer, listenOnCallbackPort, startOAuthFlow, isSignedHostUrl, hostOf, SIGNED_HOSTS, signFor, traceQueueCall,
@@ -4290,12 +4352,29 @@ const OA_REGION = "cn-southwest-2"
 const OA_SERVICE = "apic"
 /** The OAuth client for OfficeAce sign-in and renewal. */
 const OA_AGENTARTS_CLIENT_ID = "pdp5_for_agentarts"
-const OA_LOGIN_POLL_MS = 2500
+/** Explicit browser-like UA avoids Huawei WAF 403 (`TM.00000001`) on auth/gateway endpoints. */
+const OA_HTTP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const OA_LOGIN_BG_IMG = "https://res-static.hc-cdn.cn/cloudbu-site/china/zh-cn/officeace/login-bg.png"
+const OA_LOGIN_AD_IMG = "https://res-static.hc-cdn.cn/cloudbu-site/china/zh-cn/officeace/login-ad.png"
+const OA_LOGIN_POLL_MS = 2000
+const OA_LOGIN_BACKOFF_BASE_MS = 5000
+const OA_LOGIN_BACKOFF_MAX_MS = 60_000
 const OA_LOGIN_TIMEOUT_MS = 10 * 60 * 1000
 const OA_RATES_TTL_MS = 20 * 60 * 1000
 const OA_RATES_RETRY_MS = 400
-const OA_REFRESH_LEAD_MS = 10 * 60 * 1000
+const OA_REFRESH_LEAD_MS = 30 * 60 * 1000
+const OA_REFRESH_LEAD_MIN_MS = 10 * 60 * 1000
+const OA_REFRESH_LEAD_MAX_MS = 30 * 60 * 1000
+const OA_REFRESH_TOKEN_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const OA_TOKEN_TIMEOUT_MS = 30_000
+const OA_BANNED_CODE = "AgentArts.11000006"
+const OA_NOT_READY_CODE = "AgentArts.11000009"
+const OA_RATE_LIMIT_CODE = "AgentArts.1100011"
+const OA_UNPROVISIONED_MESSAGE =
+  "账号登录成功，但控制面响应里没有 model_auth_info（该账号尚未开通 OfficeAce / MaaS 服务）。" +
+  "请先在 OfficeAce（果办）客户端兑换邀请码或开通免费体验套餐后，再回到 magpie 重新登录。"
+const OA_BANNED_MESSAGE =
+  "该华为云账号已被 OfficeAce 限制或封禁（AgentArts.11000006），无法登录使用，请更换其他华为云账号。"
 
 /**
  * The models shown before a sign-in, and while an account's rates table has
@@ -4331,22 +4410,38 @@ const OFFICEACE_ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACA
 
 // ---- OfficeAce browser sign-in --------------------------------------------
 
-async function officeAceRegisterState(fetcher) {
+async function officeAceRegisterStateWithClock(fetcher) {
   const r = await fetcher(`${OA_CLAW_BASE}${OA_STATE_PATH}`, {
     method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "User-Agent": OA_HTTP_USER_AGENT,
+    },
     body: "{}",
     signal: AbortSignal.timeout(OA_TOKEN_TIMEOUT_MS),
   })
+  const clockOffsetMs = normalizeClockOffsetMs(readServerClockOffsetMs(r))
   const j = r.ok ? await r.json().catch(() => null) : null
   const state = j?.state ?? j?.data?.state
   if (typeof state !== "string" || !state) {
     throw new Error(`OfficeAce state 登记失败：HTTP ${r.status}`)
   }
-  return state
+  return { state, clockOffsetMs }
 }
 
-function officeAceAuthorizeUrl(state, pkce) {
+async function officeAceRegisterState(fetcher) {
+  return (await officeAceRegisterStateWithClock(fetcher)).state
+}
+
+/**
+ * Build the Huawei Cloud SSO sign-in URL for OfficeAce.
+ *
+ * `auth.huaweicloud.com/authui/v1/oauth2/authorize` ignores `prompt=login`, so
+ * switching accounts (`forceLogin: true`) routes through `/authui/logout?service=...`
+ * first to drop the browser's current Huawei Cloud session before re-entering OAuth.
+ */
+function officeAceAuthorizeUrl(state, pkce, { forceLogin = false } = {}) {
   const params = new URLSearchParams({
     client_id: OA_AGENTARTS_CLIENT_ID,
     code_challenge: pkce.codeChallenge,
@@ -4357,36 +4452,125 @@ function officeAceAuthorizeUrl(state, pkce) {
     response_type: "code",
   })
   const inner = `${OA_LOGIN_AUTH_BASE}/authui/v1/oauth2/authorize?${params}`
-  return `${OA_LOGIN_AUTH_BASE}/authui/login.html?service=${encodeURIComponent(inner)}`
+  if (forceLogin) {
+    return `${OA_LOGIN_AUTH_BASE}/authui/logout?service=${encodeURIComponent(inner)}`
+  }
+  const loginParams = new URLSearchParams({
+    service: inner,
+    background_img_url: OA_LOGIN_BG_IMG,
+    portal_img_url: OA_LOGIN_AD_IMG,
+  })
+  return `${OA_LOGIN_AUTH_BASE}/authui/login.html?${loginParams}`
 }
 
-async function officeAcePollCode(state, fetcher, deadline) {
-  const url = `${OA_CLAW_BASE}${OA_CODE_PATH}?state=${encodeURIComponent(state)}`
-  try {
-    let remaining = deadline - Date.now()
-    while (remaining > 0) {
-      const res = await fetcher(url, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(Math.min(remaining, OA_TOKEN_TIMEOUT_MS)),
-      })
-      if (res.status === 404) throw new Error("授权码已失效或 state 不认识，请重新发起")
-      if (res.ok && res.status !== 202) {
-        const j = await res.json().catch(() => null)
-        if (Date.now() >= deadline) break
-        const code = j?.code ?? j?.data?.code ?? j?.authorization_code
-        if (typeof code === "string" && code) return code
-        if (j?.error) throw new Error(String(j.error_msg || j.error))
-      }
-      const delay = Math.min(OA_LOGIN_POLL_MS, deadline - Date.now())
-      if (delay <= 0) break
-      await new Promise((resolve) => setTimeout(resolve, delay))
-      remaining = deadline - Date.now()
+function sleepAbortable(ms, signal) {
+  if (ms <= 0) return Promise.resolve()
+  if (signal?.aborted) return Promise.reject(new Error("OfficeAce 登录已取消"))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error("OfficeAce 登录已取消"))
     }
-  } catch (e) {
-    if (Date.now() < deadline) throw e
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+async function officeAcePollCode(state, fetcher, deadline, opts = {}) {
+  const url = `${OA_CLAW_BASE}${OA_CODE_PATH}?state=${encodeURIComponent(state)}`
+  const pollMs = opts.pollMs ?? OA_LOGIN_POLL_MS
+  const backoffBaseMs = opts.backoffBaseMs ?? OA_LOGIN_BACKOFF_BASE_MS
+  const backoffMaxMs = opts.backoffMaxMs ?? OA_LOGIN_BACKOFF_MAX_MS
+  const signal = opts.signal
+  let rateLimitStreak = 0
+
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error("OfficeAce 登录已取消")
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+
+    const timeoutSignal = AbortSignal.timeout(Math.min(remaining, OA_TOKEN_TIMEOUT_MS))
+    const reqSignal = signal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal, timeoutSignal])
+      : timeoutSignal
+
+    let res
+    try {
+      res = await fetcher(url, {
+        method: "GET",
+        headers: { Accept: "application/json", "User-Agent": OA_HTTP_USER_AGENT },
+        signal: reqSignal,
+      })
+    } catch {
+      if (signal?.aborted) throw new Error("OfficeAce 登录已取消")
+      if (Date.now() >= deadline) break
+      // Transient network hiccup / timeout: wait one poll interval instead of aborting the 10-minute login.
+      const wait = Math.min(pollMs, deadline - Date.now())
+      if (wait <= 0) break
+      await sleepAbortable(wait, signal)
+      continue
+    }
+
+    if (res.status === 404) throw new Error("授权码已失效或 state 不认识，请重新发起")
+
+    const rawText = await res.text().catch(() => "")
+    const j = safeJson(rawText)
+    const errorCode = firstOf(j?.error_code, j?.errorCode)
+
+    // Back off exponentially (5s → 10s → 20s → 40s → 60s) on CLAW rate limits / 503.
+    const rateLimited =
+      res.status === 429 ||
+      res.status === 503 ||
+      errorCode === OA_RATE_LIMIT_CODE ||
+      /too many requests|rate.?limit/i.test(rawText)
+    if (rateLimited) {
+      rateLimitStreak += 1
+      const backoff = Math.min(backoffMaxMs, backoffBaseMs * (2 ** (rateLimitStreak - 1)))
+      const wait = Math.min(backoff, deadline - Date.now())
+      if (wait <= 0) break
+      await sleepAbortable(wait, signal)
+      continue
+    }
+    rateLimitStreak = 0
+
+    // Still waiting for browser login completion (`202` or `AgentArts.11000009`).
+    if (res.status === 202 || errorCode === OA_NOT_READY_CODE) {
+      const wait = Math.min(pollMs, deadline - Date.now())
+      if (wait <= 0) break
+      await sleepAbortable(wait, signal)
+      continue
+    }
+
+    if (res.ok) {
+      if (Date.now() >= deadline) break
+      const code = j?.code ?? j?.data?.code ?? j?.authorization_code
+      if (typeof code === "string" && code) return code
+      if (j?.error || j?.error_msg) throw new Error(String(j.error_msg || j.error))
+    }
+
+    const delay = Math.min(pollMs, deadline - Date.now())
+    if (delay <= 0) break
+    await sleepAbortable(delay, signal)
   }
+  if (signal?.aborted) throw new Error("OfficeAce 登录已取消")
   throw new Error("OfficeAce 登录超时（10 分钟）")
+}
+
+function parseUserNameFromPrincipalUrn(urn) {
+  if (typeof urn !== "string" || !urn) return ""
+  const match = urn.match(/:(?:user|assumed-agency|agency):([^/:]+)$/i)
+  return match?.[1] ? match[1].trim() : ""
+}
+
+function refreshExpiresAtFromToken(token, nowMs = Date.now()) {
+  const direct = firstOf(token?.refresh_token_expires_at, token?.refresh_expires_at)
+  if (direct && Number.isFinite(Date.parse(direct))) return new Date(Date.parse(direct)).toISOString()
+  const ttlSec = Number(token?.refresh_token_expires_in ?? token?.refresh_expires_in)
+  if (Number.isFinite(ttlSec) && ttlSec > 0) return new Date(nowMs + ttlSec * 1000).toISOString()
+  return new Date(nowMs + OA_REFRESH_TOKEN_FALLBACK_TTL_MS).toISOString()
 }
 
 function idTokenClaimsOf(idToken) {
@@ -4433,14 +4617,19 @@ function officeAceCredentialOf(auth) {
   const codeArtsShape = !!flat.access_key_id && !!flat.secret_access_key
   const profile = profileOf({ refresh_token: pick(flat.refresh_token, auth.refresh) }) || {}
   const domain = pick(flat.domain_id, flat.accountId, profile.account_id, profile.domain_id)
+  const rawOffset = flat.clock_offset_ms ?? flat.clockOffsetMs
+  const clockOffsetMs = typeof rawOffset === "number" && Number.isFinite(rawOffset) ? rawOffset : undefined
   return {
     access_key_id: access,
     secret_access_key: secret,
     security_token: securityToken,
     expires_at: pick(flat.expires_at, flat.expiresAt, typeof auth.expires === "number" ? new Date(auth.expires).toISOString() : ""),
+    issued_at: pick(flat.issued_at, flat.issuedAt),
     refresh_token: pick(auth.refresh, flat.refresh_token, flat.refreshToken),
+    refresh_expires_at: pick(flat.refresh_expires_at, flat.refreshExpiresAt),
     code_verifier: pick(flat.code_verifier, flat.codeVerifier),
     dpop_private_key_jwk: flat.dpop_private_key_jwk ?? flat.dpopPrivateJwk ?? null,
+    ...(clockOffsetMs !== undefined ? { clock_offset_ms: clockOffsetMs } : {}),
     session_id: pick(flat.session_id),
     user_phone: pick(flat.user_phone, auth.user_phone),
     user_id: pick(flat.user_id),
@@ -4474,9 +4663,12 @@ function officeAceCredentialRecord(cred) {
     securityToken: firstOf(cred.security_token),
     projectId: firstOf(cred.project_id),
     expiresAt: firstOf(cred.expires_at),
+    ...(cred.issued_at ? { issuedAt: cred.issued_at } : {}),
     refreshToken: firstOf(cred.refresh_token),
+    ...(cred.refresh_expires_at ? { refreshExpiresAt: cred.refresh_expires_at } : {}),
     codeVerifier: firstOf(cred.code_verifier),
     dpopPrivateJwk: cred.dpop_private_key_jwk ?? null,
+    ...(typeof cred.clock_offset_ms === "number" && Number.isFinite(cred.clock_offset_ms) ? { clockOffsetMs: cred.clock_offset_ms } : {}),
     session_id: firstOf(cred.session_id),
     accountId: firstOf(profile.account_id, profile.domain_id, cred.account_id, cred.domain_id),
     user_phone: firstOf(cred.user_phone),
@@ -4612,7 +4804,10 @@ function signOfficeAceV11(urlStr, cred, method = "GET", body, dateOverride) {
 
 /** One signed OfficeAce request; a network error is `status: 0` with its reason. */
 async function officeAceSigned(cred, urlStr, method = "GET", body, fetcher = fetch) {
-  const headers = signOfficeAceV11(urlStr, cred, method, body)
+  const headers = {
+    ...signOfficeAceV11(urlStr, cred, method, body),
+    "User-Agent": OA_HTTP_USER_AGENT,
+  }
   try {
     const res = await fetcher(urlStr, {
       method,
@@ -4632,13 +4827,18 @@ async function officeAceSigned(cred, urlStr, method = "GET", body, fetcher = fet
 /**
  * Read the account's MaaS Basic credentials and base URL from the CLAW
  * permission check — the same call OfficeAce's own sign-in ends with, signed
- * with the STS triple every Huawei Cloud sign-in yields. An account that has
- * not opened MaaS answers without `model_auth_info`: that is not a failure,
- * it only means catalog/chat have nothing to use yet.
+ * with the STS triple every Huawei Cloud sign-in yields.
+ *
+ * Throws `{ banned: true, errorCode: "AgentArts.11000006" }` if the account is
+ * banned/restricted, or an Error with `{ status, errorCode }` on non-2xx.
  */
 async function fetchOfficeAceMaasInfo(cred, fetcher = fetch) {
   const url = `${OA_CLAW_BASE}${OA_PERMISSION_PATH}`
-  const extra = { "content-type": "application/json" }
+  const extra = {
+    "content-type": "application/json",
+    "x-subscription-type": "v2",
+    ...(cred.project_id ? { "x-project-id": cred.project_id } : {}),
+  }
   const signed = await signRequestHuawei(
     cred.access_key_id, cred.secret_access_key, cred.security_token, "GET", url, new Uint8Array(), extra,
   )
@@ -4646,17 +4846,32 @@ async function fetchOfficeAceMaasInfo(cred, fetcher = fetch) {
   signed.forEach((value, key) => {
     if (key !== "host") headers.set(key, value)
   })
+  headers.set("user-agent", OA_HTTP_USER_AGENT)
   const res = await fetcher(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(OA_TOKEN_TIMEOUT_MS) })
-  if (!res.ok) throw new Error(`OfficeAce permission check failed: HTTP ${res.status}`)
-  const body = await res.json().catch(() => null)
-  const info = body?.subscription?.model_info
+  const rawText = await res.text().catch(() => "")
+  const body = safeJson(rawText)
+  const errorCode = firstOf(body?.error_code, body?.errorCode)
+  if (errorCode === OA_BANNED_CODE) {
+    throw Object.assign(new Error(OA_BANNED_MESSAGE), { banned: true, errorCode: OA_BANNED_CODE, status: res.status })
+  }
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`OfficeAce permission check failed: HTTP ${res.status}${errorCode ? ` (${errorCode})` : ""}`),
+      { status: res.status, ...(errorCode ? { errorCode } : {}) },
+    )
+  }
+  const info = body?.subscription?.model_info ?? body?.model_info ?? body?.modelInfo
   const auth = info?.model_auth_info
   return {
     account_id: firstOf(body?.account_id),
     principal_id: firstOf(body?.principal_id),
+    principal_urn: firstOf(body?.principal_urn),
+    user_name: firstOf(body?.user_name, parseUserNameFromPrincipalUrn(body?.principal_urn)),
+    project_id: firstOf(body?.project_id),
     model_app_key: typeof auth?.model_app_key === "string" ? auth.model_app_key : "",
     model_app_secret: typeof auth?.model_app_secret === "string" ? auth.model_app_secret : "",
     maas_base_url: typeof info?.model_api_url_base === "string" ? info.model_api_url_base : "",
+    parsed: body !== null,
   }
 }
 
@@ -4735,7 +4950,7 @@ async function readOfficeAceTokenRates(cred, fetcher) {
 /** `GET {maas}/v2/models`, names carrying the account's multiplier (`· x1.5`). */
 async function fetchOfficeAceCatalog(cred, fetcher = fetch) {
   const r = await fetcher(`${officeAceMaasBase(cred)}${OA_MODELS_PATH}`, {
-    headers: { Accept: "application/json", Authorization: basicAuthorization(cred) },
+    headers: { Accept: "application/json", Authorization: basicAuthorization(cred), "User-Agent": OA_HTTP_USER_AGENT },
     signal: AbortSignal.timeout(OA_TOKEN_TIMEOUT_MS),
   })
   if (!r.ok) throw new Error(`OfficeAce catalog read failed: HTTP ${r.status}`)
@@ -5111,7 +5326,11 @@ async function officeAceChatFetch({ input, init, credential, renew, fetcher = fe
   const call = (cred) =>
     fetcher(target, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: basicAuthorization(cred) },
+      headers: {
+        "content-type": "application/json",
+        authorization: basicAuthorization(cred),
+        "user-agent": OA_HTTP_USER_AGENT,
+      },
       body,
       signal,
     })
@@ -5342,8 +5561,13 @@ function renewSharedCredential(cred, run, client = refreshClientOf(cred)) {
     .then(run)
     .then((next) => {
       // A rotation rebuilds only the STS half of a credential: what the account
-      // carries besides it (its MaaS pair, its phone, its session) stays.
-      for (const k of ["model_app_key", "model_app_secret", "maas_base_url", "user_phone", "domain_id", "oauth_client"]) {
+      // carries besides it (its MaaS pair, its phone, its session, its refresh
+      // metadata) stays.
+      for (const k of [
+        "model_app_key", "model_app_secret", "maas_base_url", "user_phone",
+        "domain_id", "account_id", "user_id", "user_name", "project_id",
+        "oauth_client", "refresh_expires_at",
+      ]) {
         if (cred[k] && !next[k]) next[k] = cred[k]
       }
       // The new token belongs to the same chain: a record still holding the
@@ -5361,9 +5585,39 @@ function renewSharedCredential(cred, run, client = refreshClientOf(cred)) {
 }
 
 /**
+ * Dynamic refresh lead: 25% of STS lifetime clamped to [10 min, 30 min],
+ * falling back to `OA_REFRESH_LEAD_MS` (30 min) when `issued_at` is absent.
+ */
+function officeAceRefreshLeadMs(cred) {
+  const expiresMs = Date.parse(firstOf(cred?.expires_at))
+  const issuedMs = Date.parse(firstOf(cred?.issued_at))
+  if (Number.isFinite(expiresMs) && Number.isFinite(issuedMs) && expiresMs > issuedMs) {
+    const lifetime = expiresMs - issuedMs
+    return Math.min(OA_REFRESH_LEAD_MAX_MS, Math.max(OA_REFRESH_LEAD_MIN_MS, Math.round(lifetime * 0.25)))
+  }
+  return OA_REFRESH_LEAD_MS
+}
+
+/** Is this credential close enough to its STS expiry to renew first? */
+function nearOfficeAceExpiry(cred, nowMs = Date.now()) {
+  const at = Date.parse(firstOf(cred?.expires_at))
+  return Number.isFinite(at) && at - nowMs <= officeAceRefreshLeadMs(cred)
+}
+
+/** Has the 30-day refresh_token itself already expired? */
+function isOfficeAceRefreshExpired(cred, nowMs = Date.now()) {
+  const at = Date.parse(firstOf(cred?.refresh_expires_at))
+  return Number.isFinite(at) && at <= nowMs
+}
+
+/**
  * Renew a credential through the OAuth client that issued its refresh token:
  * the legacy CodeArts flow (verifier + DPoP key), or the OfficeAce flow
  * (`pdp5_for_agentarts`, DPoP key only).
+ *
+ * Strictly decoupled from the MaaS data plane: routine STS renewal never calls
+ * `client-permission-validate`, so a transient CLAW outage or rate limit can
+ * never delay or lose a freshly rotated single-use refresh token.
  */
 async function renewOfficeAceCredential(cred, fetcher = fetch) {
   if (!cred.refresh_token) {
@@ -5372,51 +5626,169 @@ async function renewOfficeAceCredential(cred, fetcher = fetch) {
   if (!cred.dpop_private_key_jwk) {
     throw Object.assign(new Error("OfficeAce 凭据无法续期（DPoP 私钥缺失），请重新登录"), { signIn: "expired" })
   }
+  if (isOfficeAceRefreshExpired(cred)) {
+    throw Object.assign(
+      new Error("OfficeAce refresh token 已过期，请重新登录"),
+      { signIn: "expired", errorCode: "REFRESH_EXPIRED" },
+    )
+  }
   const keyPair = keyPairFromStoredJwk(cred.dpop_private_key_jwk)
   const client = refreshClientOf(cred)
+  let nextClockOffset = cred.clock_offset_ms
+  const reqOpts = {
+    clockOffsetMs: cred.clock_offset_ms,
+    userAgent: OA_HTTP_USER_AGENT,
+    onClockOffset: (offset) => { nextClockOffset = offset },
+  }
   const token = client === "codearts-agent"
     ? await requestToken({
         client_id: CLIENT_ID,
         code_verifier: firstOf(cred.code_verifier),
         grant_type: GRANT_REFRESH_TOKEN,
         refresh_token: firstOf(cred.refresh_token),
-      }, keyPair, fetcher, "OfficeAce")
+      }, keyPair, fetcher, "OfficeAce", reqOpts)
     : await requestToken({
         client_id: OA_AGENTARTS_CLIENT_ID,
         grant_type: GRANT_REFRESH_TOKEN,
         refresh_token: firstOf(cred.refresh_token),
-      }, keyPair, fetcher, "OfficeAce")
+      }, keyPair, fetcher, "OfficeAce", reqOpts)
+  const nowMs = Date.now()
   const next = credentialFromTokenResponse(token, firstOf(cred.code_verifier), keyPair)
+  next.issued_at = new Date(nowMs).toISOString()
   // What a rotation does not rebuild: the account's one upstream session, its
-  // identity, its phone and the MaaS credentials behind the preserved appKey.
+  // identity, its phone and its long-lived MaaS Basic credentials.
   for (const k of ["session_id", "domain_id", "account_id", "user_id", "user_name", "user_phone", "model_app_key", "model_app_secret", "maas_base_url", "project_id", "oauth_client"]) {
     if (cred[k]) next[k] = cred[k]
   }
   if (token?.credentials?.project_id) next.project_id = token.credentials.project_id
-  if (!next.refresh_token) next.refresh_token = cred.refresh_token
+  const tokenReused = !next.refresh_token || next.refresh_token === cred.refresh_token
+  if (tokenReused) {
+    next.refresh_token = cred.refresh_token
+    next.refresh_expires_at = firstOf(token?.refresh_token_expires_at, token?.refresh_expires_at, cred.refresh_expires_at) || refreshExpiresAtFromToken(token, nowMs)
+  } else {
+    next.refresh_expires_at = refreshExpiresAtFromToken(token, nowMs)
+  }
   if (!next.oauth_client) next.oauth_client = client
-  // The MaaS Basic pair is minted per permission check and can rotate with the
-  // session: read it again when this account has one. Best effort — the stored
-  // pair stands when the CLAW call is down.
-  if (cred.model_app_key) {
-    const info = await fetchOfficeAceMaasInfo(next, fetcher).catch(() => null)
-    if (info?.model_app_key) {
-      const { model_app_key, model_app_secret, maas_base_url, account_id } = info
-      Object.assign(next, { model_app_key, model_app_secret, maas_base_url })
-      if (account_id) next.account_id = account_id
-      const account = client === OA_AGENTARTS_CLIENT_ID ? officeAceAccountKeyIdentity(next) : accountIdentityOf(next).id
-      oaMaasCache.set(account || next.access_key_id, { at: Date.now(), info })
-    }
+  if (typeof nextClockOffset === "number" && Number.isFinite(nextClockOffset)) {
+    next.clock_offset_ms = nextClockOffset
   }
   return next
 }
 
+const OA_TOKEN_HISTORY_CAP = 32
+
+function addBoundedToken(set, token) {
+  if (!token) return
+  if (!set.has(token) && set.size >= OA_TOKEN_HISTORY_CAP) {
+    const oldest = set.keys().next().value
+    if (oldest !== undefined) set.delete(oldest)
+  }
+  set.add(token)
+}
+
 /**
- * Is this credential close enough to its expiry to renew first?
+ * Per-account refresh-token chain state machine (adapted from `officeace2api`).
+ *
+ * Separates server-rejected `deadTokens` (`STS5.1806`/`STS5.1807`/`invalid_grant`)
+ * from locally rotated `consumedTokens`, preserves reused tokens when STS answers
+ * without rotating, prevents stale rejections from poisoning a newer rotated token,
+ * and auto-rearms when a fresh login supplies a new token.
  */
-function nearOfficeAceExpiry(cred) {
-  const at = Date.parse(firstOf(cred?.expires_at))
-  return Number.isFinite(at) && at - Date.now() <= OA_REFRESH_LEAD_MS
+function createOfficeAceRefreshState() {
+  const entries = new Map() // accountKey → state
+  const ensure = (accountKey) => {
+    let s = entries.get(accountKey)
+    if (!s) {
+      s = {
+        deadTokens: new Set(),
+        consumedTokens: new Set(),
+        rotatedCred: null,
+        rotatedToken: "",
+        chainBroken: false,
+        brokenReason: "",
+        brokenErrorCode: "",
+      }
+      entries.set(accountKey, s)
+    }
+    return s
+  }
+  const expiredError = (message, errorCode) => Object.assign(
+    new Error(message || "OfficeAce refresh token 已失效，请重新登录"),
+    { signIn: "expired", ...(errorCode ? { errorCode } : {}) },
+  )
+
+  return {
+    get(accountKey) {
+      return entries.get(accountKey) ?? null
+    },
+    rearm(accountKey, freshToken = "") {
+      if (!accountKey) return
+      const s = ensure(accountKey)
+      s.chainBroken = false
+      s.brokenReason = ""
+      s.brokenErrorCode = ""
+      s.rotatedCred = null
+      s.rotatedToken = firstOf(freshToken)
+    },
+    preCheck(accountKey, token, nowMs = Date.now()) {
+      if (!accountKey || !token) return { action: "proceed" }
+      const s = entries.get(accountKey)
+      if (!s) return { action: "proceed" }
+      if (s.deadTokens.has(token)) {
+        return { action: "fail", error: expiredError(s.brokenReason, s.brokenErrorCode) }
+      }
+      if (s.consumedTokens.has(token)) {
+        if (s.rotatedCred && s.rotatedToken && !s.deadTokens.has(s.rotatedToken)) {
+          return nearOfficeAceExpiry(s.rotatedCred, nowMs)
+            ? { action: "advance", cred: s.rotatedCred }
+            : { action: "reuse", cred: s.rotatedCred }
+        }
+        return { action: "fail", error: expiredError(s.brokenReason || "OfficeAce refresh token 已被消费，请重新登录", s.brokenErrorCode) }
+      }
+      if (s.chainBroken) {
+        // A brand-new unseen token (e.g. re-login from another instance) auto-rearms the chain.
+        if (!s.rotatedToken || token !== s.rotatedToken) {
+          s.chainBroken = false
+          s.brokenReason = ""
+          s.brokenErrorCode = ""
+          s.rotatedCred = null
+          s.rotatedToken = ""
+          return { action: "proceed" }
+        }
+        return { action: "fail", error: expiredError(s.brokenReason, s.brokenErrorCode) }
+      }
+      return { action: "proceed" }
+    },
+    recordSuccess(accountKey, sentToken, nextCred) {
+      if (!accountKey || !nextCred) return { tokenReused: false }
+      const s = ensure(accountKey)
+      const nextToken = firstOf(nextCred.refresh_token)
+      const tokenReused = !nextToken || nextToken === sentToken
+      if (!tokenReused && sentToken) addBoundedToken(s.consumedTokens, sentToken)
+      s.rotatedCred = nextCred
+      s.rotatedToken = nextToken || firstOf(sentToken)
+      s.chainBroken = false
+      s.brokenReason = ""
+      s.brokenErrorCode = ""
+      return { tokenReused }
+    },
+    recordTerminalFailure(accountKey, rejectedToken, err) {
+      if (!accountKey) return
+      const s = ensure(accountKey)
+      if (rejectedToken) addBoundedToken(s.deadTokens, rejectedToken)
+      // Never let a stale token's rejection poison an already-rotated newer token.
+      if (!s.rotatedToken || rejectedToken === s.rotatedToken) {
+        s.chainBroken = true
+        s.brokenReason = err?.message || "OfficeAce refresh token 已失效，请重新登录"
+        s.brokenErrorCode = firstOf(err?.errorCode)
+        s.rotatedCred = null
+        s.rotatedToken = ""
+      }
+    },
+    clear() {
+      entries.clear()
+    },
+  }
 }
 
 /**
@@ -5461,9 +5833,159 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
       /* no log channel */
     }
   }
+  const refreshState = createOfficeAceRefreshState()
+  const gatewayHealGates = new Map() // accountKey → Promise
+
   /** This account's credential, as either shape declares it. */
   const credential = (auth) => officeAceCredentialOf(auth)
+  const accountKeyOf = (cred) => officeAceAccountKeyIdentity(cred) || cred?.session_id || cred?.access_key_id || ""
   const renewNow = (cred) => renewSharedCredential(cred, () => renewOfficeAceCredential(cred, fetcher))
+
+  /** Renew STS with per-account dead/consumed token chain protection. */
+  async function renewWithState(cred) {
+    const accountKey = accountKeyOf(cred)
+    const initialToken = firstOf(cred?.refresh_token)
+    const check = refreshState.preCheck(accountKey, initialToken)
+    if (check.action === "fail") throw check.error
+    if (check.action === "reuse") return check.cred
+    const targetCred = check.action === "advance" ? check.cred : cred
+    const sentToken = firstOf(targetCred?.refresh_token)
+    try {
+      const next = await renewNow(targetCred)
+      if (next) refreshState.recordSuccess(accountKey, sentToken, next)
+      return next
+    } catch (err) {
+      if (err?.signIn === "expired") {
+        refreshState.recordTerminalFailure(accountKey, sentToken, err)
+      }
+      throw err
+    }
+  }
+
+  /**
+   * Single-flight on-demand MaaS Basic key heal via `client-permission-validate`.
+   * Decoupled from routine STS renewal; only invoked when MaaS credentials are
+   * missing or when chat receives a `401 / APIG.1009` Basic rejection.
+   */
+  async function healGatewayKey(cred, { force = false } = {}) {
+    if (!force && cred.model_app_key && cred.model_app_secret) {
+      return { changed: false, cred }
+    }
+    const key = accountKeyOf(cred)
+    const run = async () => {
+      try {
+        const info = await fetchOfficeAceMaasInfo(cred, fetcher)
+        if (!info?.model_app_key || !info?.model_app_secret) {
+          return { changed: false, cred, info }
+        }
+        const merged = {
+          ...cred,
+          model_app_key: info.model_app_key,
+          model_app_secret: info.model_app_secret,
+          ...(info.maas_base_url ? { maas_base_url: info.maas_base_url } : {}),
+          ...(info.account_id && !cred.account_id ? { account_id: info.account_id } : {}),
+          ...(info.project_id && !cred.project_id ? { project_id: info.project_id } : {}),
+          ...(info.principal_id && !cred.user_id ? { user_id: info.principal_id } : {}),
+          ...(info.user_name && !cred.user_name ? { user_name: info.user_name } : {}),
+        }
+        if (key) oaMaasCache.set(key, { at: Date.now(), info })
+        return { changed: oaBasicFingerprint(merged) !== oaBasicFingerprint(cred), cred: merged, info }
+      } catch (error) {
+        return { changed: false, cred, error }
+      }
+    }
+    if (!key) return run()
+    const inFlight = gatewayHealGates.get(key)
+    if (inFlight) return inFlight
+    const promise = run().finally(() => {
+      if (gatewayHealGates.get(key) === promise) gatewayHealGates.delete(key)
+    })
+    gatewayHealGates.set(key, promise)
+    return promise
+  }
+
+  function buildAuthMethod({ label, forceLogin, instructions }) {
+    return {
+      type: "oauth",
+      label,
+      async authorize() {
+        const pkce = await generatePkcePair()
+        const keyPair = await generateDpopKeyPair()
+        const { state, clockOffsetMs: initialClockOffset } = await officeAceRegisterStateWithClock(fetcher)
+        return {
+          url: officeAceAuthorizeUrl(state, pkce, { forceLogin }),
+          instructions,
+          method: "auto",
+          async callback() {
+            try {
+              const deadline = Date.now() + OA_LOGIN_TIMEOUT_MS
+              const code = await officeAcePollCode(state, fetcher, deadline)
+              let clockOffsetMs = initialClockOffset
+              const token = await requestToken({
+                client_id: OA_AGENTARTS_CLIENT_ID,
+                code,
+                code_verifier: pkce.codeVerifier,
+                grant_type: GRANT_AUTHORIZATION_CODE,
+                redirect_uri: OA_REDIRECT_URI,
+              }, keyPair, fetcher, "OfficeAce", {
+                clockOffsetMs,
+                userAgent: OA_HTTP_USER_AGENT,
+                onClockOffset: (offset) => { clockOffsetMs = offset },
+              })
+              const nowMs = Date.now()
+              const cred = credentialFromTokenResponse(token, pkce.codeVerifier, keyPair)
+              cred.oauth_client = OA_AGENTARTS_CLIENT_ID
+              cred.issued_at = new Date(nowMs).toISOString()
+              cred.refresh_expires_at = refreshExpiresAtFromToken(token, nowMs)
+              if (typeof clockOffsetMs === "number" && Number.isFinite(clockOffsetMs)) {
+                cred.clock_offset_ms = clockOffsetMs
+              }
+              // The STS project the triple belongs to, as officeace2api keeps
+              // it: the V11 signer sends it as X-Project-ID.
+              if (token?.credentials?.project_id) cred.project_id = token.credentials.project_id
+              const claims = idTokenClaimsOf(token.id_token)
+              if (claims.sub) cred.user_id = claims.sub
+              if (claims.preferred_username || claims.name) cred.user_name = claims.preferred_username || claims.name
+
+              let info = null
+              try {
+                info = await fetchOfficeAceMaasInfo(cred, fetcher)
+              } catch (e) {
+                if (e?.banned) return { type: "failed", error: e.message }
+                // Transient CLAW outage (5xx/network): preserve the valid STS sign-in
+                // and let loader heal the MaaS Basic pair on demand later.
+                log(`登录时权限校验暂不可用（稍后按需补齐）：${e?.message ?? e}`, "warn")
+              }
+              if (info) {
+                if (info.parsed && (!info.model_app_key || !info.model_app_secret)) {
+                  return { type: "failed", error: OA_UNPROVISIONED_MESSAGE }
+                }
+                if (info.model_app_key) cred.model_app_key = info.model_app_key
+                if (info.model_app_secret) cred.model_app_secret = info.model_app_secret
+                if (info.maas_base_url) cred.maas_base_url = info.maas_base_url
+                if (info.project_id && !cred.project_id) cred.project_id = info.project_id
+                if (info.principal_id && !cred.user_id) cred.user_id = info.principal_id
+                if (info.user_name && !cred.user_name) cred.user_name = info.user_name
+              }
+              cred.domain_id = firstOf(info?.account_id, claims.sub)
+              if (info?.account_id) cred.account_id = info.account_id
+
+              const identity = officeAceAccountKeyIdentity(cred)
+              if (identity) {
+                noteProviderAccount(OFFICEACE_PROVIDER, identity)
+                refreshState.rearm(identity, cred.refresh_token)
+              }
+              // Single-point persistence: return the record directly to the host
+              // instead of writing a duplicate slot via `client.auth.set`.
+              return { ...officeAceRecordBody(cred), type: "success" }
+            } catch (e) {
+              return { type: "failed", error: e?.message ?? String(e) }
+            }
+          },
+        }
+      },
+    }
+  }
 
   return {
     // The provider and the models it shows before anyone is signed in.
@@ -5493,8 +6015,8 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         if (identity) noteProviderAccount(OFFICEACE_PROVIDER, identity)
 
         if (!cred.model_app_key) {
-          const healed = await withOfficeAceMaas(cred, fetcher)
-          if (healed.model_app_key) cred = healed
+          const healed = await healGatewayKey(cred)
+          if (healed.cred.model_app_key) cred = healed.cred
         }
         // The catalog and chat are behind the MaaS appKey; without it the
         // static table is all there is (and it is honest: nobody knows yet).
@@ -5553,55 +6075,19 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
       rotating: true,
 
       methods: [
-        {
-          type: "oauth",
+        buildAuthMethod({
           label: "Sign in with Huawei Cloud",
-          async authorize() {
-            const pkce = await generatePkcePair()
-            const keyPair = await generateDpopKeyPair()
-            const state = await officeAceRegisterState(fetcher)
-            return {
-              url: officeAceAuthorizeUrl(state, pkce),
-              instructions: "在浏览器用华为云账号登录 OfficeAce；登录完成后此窗口会自动关闭。",
-              method: "auto",
-              async callback() {
-                try {
-                  const deadline = Date.now() + OA_LOGIN_TIMEOUT_MS
-                  const code = await officeAcePollCode(state, fetcher, deadline)
-                  const token = await requestToken({
-                    client_id: OA_AGENTARTS_CLIENT_ID,
-                    code,
-                    code_verifier: pkce.codeVerifier,
-                    grant_type: GRANT_AUTHORIZATION_CODE,
-                    redirect_uri: OA_REDIRECT_URI,
-                  }, keyPair, fetcher, "OfficeAce")
-                  const cred = credentialFromTokenResponse(token, pkce.codeVerifier, keyPair)
-                  cred.oauth_client = OA_AGENTARTS_CLIENT_ID
-                  // The STS project the triple belongs to, as officeace2api keeps
-                  // it: the V11 signer sends it as X-Project-ID.
-                  if (token?.credentials?.project_id) cred.project_id = token.credentials.project_id
-                  const claims = idTokenClaimsOf(token.id_token)
-                  if (claims.sub) cred.user_id = claims.sub
-                  if (claims.preferred_username || claims.name) cred.user_name = claims.preferred_username || claims.name
-                  const info = await fetchOfficeAceMaasInfo(cred, fetcher).catch(() => null)
-                  if (info) {
-                    if (info.model_app_key) cred.model_app_key = info.model_app_key
-                    if (info.model_app_secret) cred.model_app_secret = info.model_app_secret
-                    if (info.maas_base_url) cred.maas_base_url = info.maas_base_url
-                  }
-                  cred.domain_id = firstOf(info?.account_id, claims.sub)
-                  await writeProviderRecord(client, OFFICEACE_PROVIDER, cred)
-                  return { ...officeAceRecordBody(cred), type: "success" }
-                } catch (e) {
-                  return { type: "failed", error: e?.message ?? String(e) }
-                }
-              },
-            }
-          },
-        },
+          forceLogin: false,
+          instructions: "在浏览器用华为云账号登录 OfficeAce；登录完成后此窗口会自动关闭。",
+        }),
+        buildAuthMethod({
+          label: "Switch Huawei Cloud Account",
+          forceLogin: true,
+          instructions: "浏览器会先退出当前华为云会话，再弹出登录页供你切换其他华为云账号；登录完成后此窗口会自动关闭。",
+        }),
       ],
 
-      /** Renew this account's credential — this card's record only. */
+      /** Renew this account's credential — STS only, this card's record only. */
       async refresh(auth) {
         // a renewal here whose save failed spent the token magpie holds: it
         // is the one given (plugins#1909)
@@ -5609,7 +6095,7 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         if (kept) unsavedRecords.delete(auth.refresh)
         const cred = credential(kept ?? auth)
         if (!cred) return undefined
-        const next = kept && !nearOfficeAceExpiry(cred) ? cred : await renewNow(cred)
+        const next = kept && !nearOfficeAceExpiry(cred) ? cred : await renewWithState(cred)
         if (!next) return undefined
         const body = officeAceRecordBody(next)
         // magpie merges this into the stored record. `accountId` is what the
@@ -5625,7 +6111,7 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         }
       },
 
-      /** Rewrite Bearer to Basic, strip the provider prefix, renew once on a 401. */
+      /** Rewrite Bearer to Basic, strip the provider prefix, heal/renew once on a 401. */
       async loader(getAuth) {
         const stored = await getAuth()
         let cred = credential(stored)
@@ -5634,9 +6120,9 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         if (identity) noteProviderAccount(OFFICEACE_PROVIDER, identity)
 
         if (!cred.model_app_key) {
-          const healed = await withOfficeAceMaas(cred, fetcher)
-          if (healed.model_app_key) {
-            cred = healed
+          const healed = await healGatewayKey(cred)
+          if (healed.cred.model_app_key) {
+            cred = healed.cred
             await persistOfficeAceRecord(client, cred, stored)
           }
         }
@@ -5677,11 +6163,28 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
               fetcher,
               renew: async () => {
                 try {
-                  const next = await renewNow(fresh)
-                  if (next) {
-                    await persistOfficeAceRecord(client, next, freshRecord ?? stored)
+                  const before = oaBasicFingerprint(fresh)
+                  // Tier 1: STS triple is still fresh → re-fetch MaaS Basic pair
+                  // without spending a single-use STS refresh token.
+                  if (!nearOfficeAceExpiry(fresh)) {
+                    const healed = await healGatewayKey(fresh, { force: true })
+                    if (healed.changed) {
+                      await persistOfficeAceRecord(client, healed.cred, freshRecord ?? stored)
+                      return healed.cred
+                    }
                   }
-                  return next
+                  // Tier 2: STS is near/past expiry or Tier 1 did not change the pair →
+                  // renew STS and persist the rotated refresh_token IMMEDIATELY before
+                  // any follow-up CLAW call (zero token-loss window).
+                  const rotated = await renewWithState(fresh)
+                  if (!rotated) return undefined
+                  await persistOfficeAceRecord(client, rotated, freshRecord ?? stored)
+                  const healed = await healGatewayKey(rotated, { force: true })
+                  if (healed.changed && oaBasicFingerprint(healed.cred) !== before) {
+                    await persistOfficeAceRecord(client, healed.cred, freshRecord ?? stored)
+                    return healed.cred
+                  }
+                  return rotated
                 } catch (e) {
                   log(`续期失败：${e?.message ?? e}`, "warn")
                   return undefined
@@ -5720,7 +6223,7 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
           let use = cred
           if (nearOfficeAceExpiry(cred) && cred.refresh_token) {
             try {
-              use = (await renewNow(cred)) ?? cred
+              use = (await renewWithState(cred)) ?? cred
               if (use !== cred) await persistOfficeAceRecord(client, use, stored)
             } catch {
               /* try with what is stored */
@@ -5748,14 +6251,22 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
 export const _officeace = {
   OFFICEACE_PROVIDER, OA_FALLBACK_MODELS, OA_UNAVAILABLE_IDS, OA_MAAS_MARKET_BASE,
   OA_SUBSCRIPTION_BASE, OA_CLAW_BASE, OA_PERMISSION_PATH, OA_TOKEN_RATES_PATH,
-  officeAceRegisterState, officeAceAuthorizeUrl, officeAcePollCode, idTokenClaimsOf, officeAceGatewayOf,
+  OA_HTTP_USER_AGENT, OA_LOGIN_BG_IMG, OA_LOGIN_AD_IMG,
+  OA_REFRESH_LEAD_MS, OA_REFRESH_LEAD_MIN_MS, OA_REFRESH_LEAD_MAX_MS,
+  OA_BANNED_CODE, OA_NOT_READY_CODE, OA_RATE_LIMIT_CODE,
+  OA_UNPROVISIONED_MESSAGE, OA_BANNED_MESSAGE,
+  officeAceRegisterState, officeAceRegisterStateWithClock, officeAceAuthorizeUrl,
+  officeAcePollCode, idTokenClaimsOf, parseUserNameFromPrincipalUrn, refreshExpiresAtFromToken,
+  officeAceGatewayOf,
   officeAceCredentialOf, officeAceCredentialRecord, officeAceRecordBody, codeArtsRecordBody,
   officeAceIdentityOf, officeAceMaasBase, officeAceModelEntry, officeAceStaticModels,
   officeAceLiveModels, fetchOfficeAceUsage, officeAceCheckin, officeAceStripPrefix,
   officeAceChatFetch, officeAceDiagnose, isOfficeAceBasicRejection, oaBasicFingerprint,
   fetchOfficeAceTokenRates, fetchOfficeAceCatalog, fetchOfficeAceMaasInfo, officeAceMaasInfo,
   signOfficeAceV11, oaSdkDate, officeAceSigned, basicAuthorization, isCodeArtsClient,
-  renewOfficeAceCredential, renewSharedCredential, nearOfficeAceExpiry,
+  renewOfficeAceCredential, renewSharedCredential,
+  officeAceRefreshLeadMs, nearOfficeAceExpiry, isOfficeAceRefreshExpired,
+  createOfficeAceRefreshState,
   accountKeySuffix, recordKeyFor, writeProviderRecord,
   refreshClientOf, refreshChainOf, refreshLineages, lineageOf, linkRotation, rememberLineage,
   noteProviderAccount, noteProviderEmpty, seenProviderAccounts,

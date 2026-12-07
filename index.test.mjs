@@ -4162,16 +4162,20 @@ async function codeArtsSignInCredential(overrides = {}) {
   }
 }
 
-test("a CodeArts sign-in writes only its own record", async () => {
+test("a CodeArts sign-in returns only its own record without dual-writing or touching OfficeAce CLAW", async () => {
   oa.seenProviderAccounts.clear()
   oa.renewalGates.clear()
   const calls = []
+  const asked = []
   const fetcher = async (url) => {
+    asked.push(String(url))
     if (String(url) === x.STS_TOKEN_ENDPOINT) return new Response(stsBody("AK-CODEARTS", oaRefreshToken()), { status: 200 })
     if (String(url).includes("iam.cn-north-4")) {
       return new Response(JSON.stringify({ user: { phone: "0086-18970098051" } }), { status: 200 })
     }
-    if (String(url).includes("/v1/claw/client-permission-validate")) return oaMaasAnswer()
+    if (String(url).includes("/v1/claw/client-permission-validate")) {
+      assert.fail("CodeArts sign-in must not call OfficeAce client-permission-validate")
+    }
     return new Response("{}", { status: 200 })
   }
   const plugin = await CodeArtsAuthPlugin({ client: oaClient(calls) }, { fetch: fetcher })
@@ -4181,15 +4185,10 @@ test("a CodeArts sign-in writes only its own record", async () => {
   await fetch(`http://127.0.0.1:${port}${x.REDIRECT_PATH}?code=C1`, { redirect: "manual" })
   const out = await done
   assert.equal(out.type, "success")
-
-  // This card's own record, at a key a renewal can find again.
-  const own = calls.find((c) => c.path?.id?.startsWith("codearts"))
-  assert.ok(own, "this card's record is written")
-  assert.match(own.path.id, /^codearts#[0-9a-f]{8}$/)
-  assert.equal(JSON.parse(own.body.access).access_key_id, "AK-CODEARTS")
-  // No OfficeAce record: a Huawei Cloud refresh token is spent once, so a
-  // second record holding it would sign this card out at its next renewal.
-  assert.equal(calls.some((c) => c.path?.id?.startsWith("officeace")), false, "no record for the other card")
+  assert.equal(JSON.parse(out.access).access_key_id, "AK-CODEARTS")
+  assert.equal(asked.some((u) => u.includes("client-permission-validate")), false, "no OfficeAce MaaS read")
+  // Single-point host persistence: callback returns the record and never dual-writes via client.auth.set.
+  assert.equal(calls.length, 0, "callback must not call client.auth.set directly")
 })
 
 test("the international browser sign-in gives an international credential, with no mainland reads (#1090)", async () => {
@@ -4233,7 +4232,7 @@ test("a mainland browser sign-in's credential carries no station, as before (#10
   await flow.close()
 })
 
-test("the OfficeAce sign-in writes only its own record", async () => {
+test("the OfficeAce sign-in returns only its own record with switch-account method available", async () => {
   oa.seenProviderAccounts.clear()
   oa.renewalGates.clear()
   const calls = []
@@ -4245,14 +4244,18 @@ test("the OfficeAce sign-in writes only its own record", async () => {
     assert.fail(`Unexpected OfficeAce sign-in request: ${url}`)
   }, { pending: true }))
   const plugin = await OfficeAceAuthPlugin({ client: oaClient(calls) }, { fetch: fetcher })
-  assert.equal(plugin.auth.methods.length, 1)
+  assert.equal(plugin.auth.methods.length, 2)
   assert.equal(plugin.auth.methods[0].type, "oauth")
   assert.equal(plugin.auth.methods[0].label, "Sign in with Huawei Cloud")
+  assert.equal(plugin.auth.methods[1].type, "oauth")
+  assert.equal(plugin.auth.methods[1].label, "Switch Huawei Cloud Account")
   const a = await plugin.auth.methods[0].authorize()
   assert.deepEqual(seen.map(({ url }) => url), [OA_STATE_URL])
   assert.equal(a.method, "auto")
   const login = new URL(a.url)
   assert.equal(login.origin + login.pathname, "https://auth.huaweicloud.com/authui/login.html")
+  assert.equal(login.searchParams.get("background_img_url"), oa.OA_LOGIN_BG_IMG)
+  assert.equal(login.searchParams.get("portal_img_url"), oa.OA_LOGIN_AD_IMG)
   const service = new URL(login.searchParams.get("service"))
   assert.equal(service.origin + service.pathname, "https://auth.huaweicloud.com/authui/v1/oauth2/authorize")
   assert.equal(service.searchParams.get("client_id"), "pdp5_for_agentarts")
@@ -4286,12 +4289,12 @@ test("the OfficeAce sign-in writes only its own record", async () => {
   assert.equal(own.user_name, "OfficeAce name")
   assert.equal(own.codeVerifier, verifier)
   assert.ok(own.dpopPrivateJwk.d)
+  assert.ok(own.issuedAt)
+  assert.ok(own.refreshExpiresAt)
   assert.equal(out.accountId, OA_TEST_ACCOUNT_ID)
 
-  const written = calls.find((c) => c.path?.id?.startsWith("officeace"))
-  assert.ok(written, "this card's record is written")
-  assert.equal(written.body.access, out.access)
-  assert.equal(calls.some((c) => c.path?.id?.startsWith("codearts")), false, "no record for the other card")
+  // Single-point host persistence: callback returns the record without calling client.auth.set.
+  assert.equal(calls.length, 0, "callback relies on the host to persist the returned record")
 })
 
 test("OfficeAce reports an expired CLAW state without exchanging or saving credentials", async () => {
@@ -4730,7 +4733,7 @@ test("a new OfficeAce sign-in names the account by the vendor id, not the masked
   assert.equal(out.accountId, sub)
   assert.equal(JSON.parse(out.access).oauth_client, "pdp5_for_agentarts")
   assert.deepEqual(seen.map(({ url }) => url), [OA_STATE_URL, OA_CODE_URL, x.STS_TOKEN_ENDPOINT, OA_PERMISSION_URL])
-  assert.equal(calls[0]?.path.id, `officeace#${oa.accountKeySuffix(sub)}`)
+  assert.equal(calls.length, 0, "callback returns the record to the host without dual-writing")
 })
 
 test("an officeace record renewal keeps a stored phone accountId", async () => {
@@ -4869,23 +4872,34 @@ test("the OfficeAce card's renewal error says OfficeAce, not CodeArts", async ()
   assert.doesNotMatch(err.message, /CodeArts token request failed/)
 })
 
-/** Sign in once through the OfficeAce card with its own fake STS. */
+/** Sign in once through the OfficeAce card with its own fake STS (host stores the returned record). */
 async function signInOfficeAce(client, opts) {
   const of = await OfficeAceAuthPlugin({ client }, { ...opts, fetch: officeAceLoginFetch(opts.fetch) })
   const a = await of.auth.methods[0].authorize()
   const out = await a.callback()
   assert.equal(out.type, "success")
   assert.equal(JSON.parse(out.access).oauth_client, "pdp5_for_agentarts")
+  const cred = oa.officeAceCredentialOf(out)
+  const identity = x.accountIdentityOf({ ...cred, user_name: "" }).id || oa.officeAceIdentityOf(cred).accountId
+  await client.auth.set({
+    path: { id: `officeace#${oa.accountKeySuffix(identity)}` },
+    body: { type: "oauth", access: out.access, refresh: out.refresh, expires: out.expires, accountId: out.accountId, uid: out.uid },
+  })
 }
 
-/** Sign in once through the CodeArts card with its own fake STS. */
+/** Sign in once through the CodeArts card with its own fake STS (host stores the returned record). */
 async function signInCodeArts(client, opts) {
   const ca = await CodeArtsAuthPlugin({ client }, opts)
   const a = await ca.auth.methods[0].authorize()
   const done = a.callback()
   const port = new URL(a.url).searchParams.get("port")
   await fetch(`http://127.0.0.1:${port}${x.REDIRECT_PATH}?code=C1`, { redirect: "manual" })
-  assert.equal((await done).type, "success")
+  const out = await done
+  assert.equal(out.type, "success")
+  await client.auth.set({
+    path: { id: `codearts#${oa.accountKeySuffix(out.accountId)}` },
+    body: { type: "oauth", access: out.access, refresh: out.refresh, expires: out.expires, accountId: out.accountId, uid: out.uid },
+  })
 }
 
 test("two accounts: removing one OfficeAce record does not bring it back when the other is listed", async () => {
@@ -5891,3 +5905,471 @@ test("the Desktop's store is read again only when it changed", async () => {
   fs.rmSync(path.join(dir, "secretStorage", "s.enc"))
   assert.equal((await read()).cred, undefined)
 })
+
+// ---- OfficeAce auth refactoring (Phases 1-3) --------------------------------
+
+test("OfficeAce switch-account method routes through /authui/logout?service=... and populates full identity", async () => {
+  oa.seenProviderAccounts.clear()
+  oa.renewalGates.clear()
+  const calls = []
+  const refresh = oaRefreshToken({ account_id: undefined, principal_urn: undefined })
+  const serverDate = new Date(Date.now() - 45_000).toUTCString()
+  const { fetcher, seen } = oaFetcher(async (url, init) => {
+    if (url === OA_STATE_URL) {
+      return new Response(JSON.stringify({ state: "S-SWITCH" }), {
+        status: 200,
+        headers: { "content-type": "application/json", date: serverDate },
+      })
+    }
+    if (url === `${oa.OA_CLAW_BASE}/v1/claw/auth/code?state=S-SWITCH`) {
+      return Response.json({ code: "CODE-SWITCH" })
+    }
+    if (url === x.STS_TOKEN_ENDPOINT) {
+      return new Response(JSON.stringify({
+        credentials: {
+          access_key_id: "AK-SW",
+          secret_access_key: "SK-SW",
+          security_token: "ST-SW",
+          project_id: "proj-sw-1",
+          expiration: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+        },
+        refresh_token: refresh,
+        refresh_token_expires_in: 30 * 24 * 3600,
+      }), { status: 200, headers: { "content-type": "application/json", date: serverDate } })
+    }
+    if (url === OA_PERMISSION_URL) {
+      assert.equal(init.headers.get("x-subscription-type"), "v2")
+      assert.equal(init.headers.get("x-project-id"), "proj-sw-1")
+      assert.equal(init.headers.get("user-agent"), oa.OA_HTTP_USER_AGENT)
+      return Response.json({
+        account_id: "acct-sw-99",
+        principal_id: "prin-sw-77",
+        principal_urn: "iam::acct-sw-99:user:alice_hw",
+        subscription: {
+          model_info: {
+            model_api_url_base: "https://gw-sw.huaweicloud-agentarts.com",
+            model_auth_info: { model_app_key: "ak-sw", model_app_secret: "as-sw" },
+          },
+        },
+      })
+    }
+    assert.fail(`Unexpected request: ${url}`)
+  })
+
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient(calls) }, { fetch: fetcher })
+  const sw = plugin.auth.methods.find((m) => m.label === "Switch Huawei Cloud Account")
+  assert.ok(sw, "switch-account method must exist")
+  const flow = await sw.authorize()
+  const logoutUrl = new URL(flow.url)
+  assert.equal(logoutUrl.origin + logoutUrl.pathname, "https://auth.huaweicloud.com/authui/logout")
+  const inner = new URL(logoutUrl.searchParams.get("service"))
+  assert.equal(inner.origin + inner.pathname, "https://auth.huaweicloud.com/authui/v1/oauth2/authorize")
+  assert.equal(inner.searchParams.get("prompt"), null, "Huawei Cloud ignores prompt=login; use /authui/logout")
+  assert.equal(inner.searchParams.get("state"), "S-SWITCH")
+
+  const out = await flow.callback()
+  assert.equal(out.type, "success")
+  assert.equal(out.accountId, "acct-sw-99")
+  const stored = JSON.parse(out.access)
+  assert.equal(stored.projectId, "proj-sw-1")
+  assert.equal(stored.user_id, "prin-sw-77")
+  assert.equal(stored.user_name, "alice_hw")
+  assert.equal(stored.modelAppKey, "ak-sw")
+  assert.equal(stored.modelAppSecret, "as-sw")
+  assert.ok(typeof stored.clockOffsetMs === "number" && stored.clockOffsetMs <= -40_000)
+  assert.ok(stored.issuedAt)
+  assert.ok(stored.refreshExpiresAt)
+  assert.equal(calls.length, 0)
+  assert.equal(seen[0].headers.get("user-agent"), oa.OA_HTTP_USER_AGENT)
+})
+
+test("officeAcePollCode handles not-ready, rate-limit backoff, transient network errors, and abort", async () => {
+  const timestamps = []
+  let step = 0
+  const fetcher = async () => {
+    timestamps.push(Date.now())
+    step += 1
+    if (step === 1) return Response.json({ error_code: oa.OA_NOT_READY_CODE, error_msg: "not ready" }, { status: 200 })
+    if (step === 2) throw new Error("ECONNRESET")
+    if (step === 3) return Response.json({ error_code: oa.OA_RATE_LIMIT_CODE, error_msg: "rate limit" }, { status: 429 })
+    if (step === 4) return new Response("service unavailable", { status: 503 })
+    if (step === 5) return new Response(null, { status: 202 })
+    return Response.json({ code: "POLL-OK" })
+  }
+  const code = await oa.officeAcePollCode("S-POLL", fetcher, Date.now() + 5000, {
+    pollMs: 10,
+    backoffBaseMs: 25,
+    backoffMaxMs: 60,
+  })
+  assert.equal(code, "POLL-OK")
+  assert.equal(step, 6)
+  // Verify exponential backoff increased wait between step 3→4 (~25ms) and step 4→5 (~50ms)
+  assert.ok(timestamps[4] - timestamps[3] >= 35, "second consecutive rate limit should back off longer")
+
+  // AbortSignal cancels polling immediately
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 15)
+  await assert.rejects(
+    () => oa.officeAcePollCode("S-ABORT", async () => new Response(null, { status: 202 }), Date.now() + 5000, {
+      pollMs: 200,
+      signal: ac.signal,
+    }),
+    /已取消/,
+  )
+})
+
+test("OfficeAce sign-in rejects unprovisioned (missing model_auth_info) and banned (AgentArts.11000006) accounts cleanly", async () => {
+  const refresh = oaRefreshToken({ account_id: undefined })
+
+  // Case 1: 200 OK without model_auth_info → clear provisioning error
+  {
+    const { fetcher } = oaFetcher(officeAceLoginFetch((url) => {
+      if (url === x.STS_TOKEN_ENDPOINT) return new Response(stsBody("AK-UNPROV", refresh, oaIdToken("sub-u", "u")))
+      if (url === OA_PERMISSION_URL) return Response.json({ account_id: "acct-u", subscription: { model_info: {} } })
+      assert.fail(`Unexpected URL: ${url}`)
+    }))
+    const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+    const flow = await plugin.auth.methods[0].authorize()
+    const out = await flow.callback()
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /model_auth_info/)
+    assert.match(out.error, /邀请码|开通/)
+  }
+
+  // Case 2: AgentArts.11000006 → clear banned error
+  {
+    const { fetcher } = oaFetcher(officeAceLoginFetch((url) => {
+      if (url === x.STS_TOKEN_ENDPOINT) return new Response(stsBody("AK-BAN", refresh, oaIdToken("sub-b", "b")))
+      if (url === OA_PERMISSION_URL) {
+        return Response.json({ error_code: oa.OA_BANNED_CODE, error_msg: "account restricted" }, { status: 403 })
+      }
+      assert.fail(`Unexpected URL: ${url}`)
+    }))
+    const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+    const flow = await plugin.auth.methods[0].authorize()
+    const out = await flow.callback()
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /AgentArts\.11000006/)
+    assert.match(out.error, /封禁|限制/)
+  }
+})
+
+test("routine OfficeAce STS renewal makes zero client-permission-validate calls and preserves MaaS Basic credentials", async () => {
+  oa.renewalGates.clear()
+  const { record } = await officeAceAuthRecord({
+    modelAppKey: "stable-ak",
+    modelAppSecret: "stable-as",
+    maasBaseUrl: "https://gw.example.invalid",
+  }, "iam::d1:user:hwDecoupled")
+  let permCalls = 0
+  let stsCalls = 0
+  const fetcher = async (url) => {
+    if (String(url).includes("/v1/claw/client-permission-validate")) {
+      permCalls += 1
+      assert.fail("Routine STS renewal must not call client-permission-validate")
+    }
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      stsCalls += 1
+      return new Response(stsBody("AK-NEXT", oaRefreshToken({ principal_urn: "iam::d1:user:hwDecoupled", jti: "R2" })), { status: 200 })
+    }
+    assert.fail(`Unexpected URL: ${url}`)
+  }
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const out = await plugin.auth.refresh(record)
+  assert.equal(stsCalls, 1)
+  assert.equal(permCalls, 0)
+  const next = JSON.parse(out.access)
+  assert.equal(next.access, "AK-NEXT")
+  assert.equal(next.modelAppKey, "stable-ak")
+  assert.equal(next.modelAppSecret, "stable-as")
+  assert.equal(next.maasBaseUrl, "https://gw.example.invalid")
+  assert.ok(next.issuedAt)
+  assert.ok(next.refreshExpiresAt)
+})
+
+test("OfficeAce chat 401 uses 2-tier recovery: fresh STS heals MaaS key without spending refresh_token; stale STS persists rotated token before CLAW call", async () => {
+  oa.renewalGates.clear()
+  // Tier 1: STS is fresh → heal Basic key directly, 0 STS refresh calls
+  {
+    const { record } = await officeAceAuthRecord({
+      expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+    }, "iam::d1:user:hwTier1")
+    let chats = 0
+    let stsCalls = 0
+    let permCalls = 0
+    const sets = []
+    const { fetcher } = oaFetcher((url) => {
+      if (url.includes("/v2/chat/completions")) {
+        chats += 1
+        return chats === 1
+          ? new Response(JSON.stringify({ error_code: "APIG.1009" }), { status: 401 })
+          : new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (url === x.STS_TOKEN_ENDPOINT) {
+        stsCalls += 1
+        assert.fail("Tier 1 healing must not spend STS refresh_token when STS is still fresh")
+      }
+      if (url === OA_PERMISSION_URL) {
+        permCalls += 1
+        return oaMaasAnswer("healed-ak", "healed-as")
+      }
+      return undefined
+    })
+    const plugin = await OfficeAceAuthPlugin({ client: oaClient(sets) }, { fetch: fetcher })
+    const loader = await plugin.auth.loader(async () => record)
+    const res = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(chats, 2)
+    assert.equal(permCalls, 1)
+    assert.equal(stsCalls, 0)
+    assert.equal(sets.length, 1)
+    assert.equal(JSON.parse(sets[0].body.access).modelAppKey, "healed-ak")
+  }
+
+  // Tier 2: STS is expired → renew STS, persist rotated refresh_token IMMEDIATELY before CLAW call
+  {
+    const { record } = await officeAceAuthRecord({
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    }, "iam::d1:user:hwTier2")
+    const events = []
+    const rotatedRefresh = oaRefreshToken({ principal_urn: "iam::d1:user:hwTier2", jti: "ROTATED-T2" })
+    const sets = []
+    const client = {
+      auth: {
+        set: async (call) => {
+          events.push("persist")
+          sets.push(call)
+        },
+      },
+      app: { log: () => {} },
+    }
+    const { fetcher } = oaFetcher((url) => {
+      if (url.includes("/v2/chat/completions")) {
+        events.push("chat")
+        return new Response(JSON.stringify({ error_code: "APIG.1009" }), { status: 401 })
+      }
+      if (url === x.STS_TOKEN_ENDPOINT) {
+        events.push("sts")
+        return new Response(stsBody("AK-T2", rotatedRefresh), { status: 200 })
+      }
+      if (url === OA_PERMISSION_URL) {
+        events.push("permission")
+        // Even if CLAW is down with 503, the rotated STS refresh_token must ALREADY be persisted.
+        return new Response("claw down", { status: 503 })
+      }
+      return undefined
+    })
+    const plugin = await OfficeAceAuthPlugin({ client }, { fetch: fetcher })
+    const loader = await plugin.auth.loader(async () => record)
+    await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+    })
+    assert.deepEqual(events, ["chat", "sts", "persist", "permission"])
+    assert.equal(sets.length, 1)
+    assert.equal(sets[0].body.refresh, rotatedRefresh, "rotated refresh_token must be saved before CLAW call")
+  }
+})
+
+test("DPoP clock skew (STS5.1804) auto-retries once with server Date-aligned iat and never marks signIn expired", async () => {
+  const kp = await x.generateDpopKeyPair()
+  const skewMs = -120_000 // server is 120s behind local clock (local clock fast)
+  const serverDateStr = new Date(Date.now() + skewMs).toUTCString()
+  const iats = []
+  let calls = 0
+
+  // Auto-heal succeeds on retry and reports normalized clock offset
+  let observedOffset
+  const healingFetcher = async (_url, init) => {
+    calls += 1
+    const dpop = new Headers(init.headers).get("dpop")
+    const payload = JSON.parse(Buffer.from(dpop.split(".")[1], "base64url").toString("utf8"))
+    iats.push(payload.iat)
+    if (calls === 1) {
+      return new Response(JSON.stringify({ error_code: "STS5.1804", error_msg: "DPoP proof issued in the future" }), {
+        status: 400,
+        headers: { "content-type": "application/json", date: serverDateStr },
+      })
+    }
+    return new Response(stsBody("AK-SKEW-OK", oaRefreshToken()), {
+      status: 200,
+      headers: { "content-type": "application/json", date: serverDateStr },
+    })
+  }
+  const token = await x.requestToken(
+    { client_id: "pdp5_for_agentarts", grant_type: "refresh_token", refresh_token: "rt-1" },
+    kp,
+    healingFetcher,
+    "OfficeAce",
+    { onClockOffset: (o) => { observedOffset = o } },
+  )
+  assert.equal(calls, 2)
+  assert.equal(token.credentials.access_key_id, "AK-SKEW-OK")
+  assert.ok(iats[0] - iats[1] >= 115 && iats[0] - iats[1] <= 125, `second DPoP iat must shift by ~120s (got ${iats[0] - iats[1]})`)
+  assert.ok(typeof observedOffset === "number" && observedOffset <= -115_000)
+
+  // Persistent STS5.1804 (no Date header) must NEVER mark signIn: "expired"
+  const alwaysSkewFetcher = async () => new Response(
+    JSON.stringify({ error_code: "STS5.1804", error_msg: "DPoP proof issued in the future" }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  )
+  let err
+  try {
+    await x.requestToken(
+      { client_id: "pdp5_for_agentarts", grant_type: "refresh_token", refresh_token: "rt-1" },
+      kp,
+      alwaysSkewFetcher,
+      "OfficeAce",
+    )
+  } catch (e) {
+    err = e
+  }
+  assert.ok(err)
+  assert.equal(err.clockSkew, true)
+  assert.equal(err.errorCode, "STS5.1804")
+  assert.notEqual(err.signIn, "expired", "STS5.1804 clock skew must never mark account expired")
+  assert.equal(x.isPermanentRefreshFailure(err), false)
+})
+
+test("dynamic 25% refresh lead and 30-day refresh_expires_at guard", async () => {
+  const base = Date.parse("2026-12-01T00:00:00Z")
+  // 2h lifetime → 30min lead
+  assert.equal(
+    oa.officeAceRefreshLeadMs({ issued_at: new Date(base).toISOString(), expires_at: new Date(base + 2 * 3600_000).toISOString() }),
+    30 * 60_000,
+  )
+  // 60min lifetime → 15min lead
+  assert.equal(
+    oa.officeAceRefreshLeadMs({ issued_at: new Date(base).toISOString(), expires_at: new Date(base + 60 * 60_000).toISOString() }),
+    15 * 60_000,
+  )
+  // 20min lifetime → clamped to 10min minimum
+  assert.equal(
+    oa.officeAceRefreshLeadMs({ issued_at: new Date(base).toISOString(), expires_at: new Date(base + 20 * 60_000).toISOString() }),
+    10 * 60_000,
+  )
+  // 8h lifetime → clamped to 30min maximum
+  assert.equal(
+    oa.officeAceRefreshLeadMs({ issued_at: new Date(base).toISOString(), expires_at: new Date(base + 8 * 3600_000).toISOString() }),
+    30 * 60_000,
+  )
+  // Missing issued_at → default 30min lead
+  assert.equal(oa.officeAceRefreshLeadMs({ expires_at: new Date(base + 2 * 3600_000).toISOString() }), 30 * 60_000)
+
+  // Expired refresh_expires_at fails locally without contacting STS
+  const { credential } = await officeAceAuthRecord({
+    refreshExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+  }, "iam::d1:user:hwRefExp")
+  const cred = oa.officeAceCredentialOf({ access: JSON.stringify(credential) })
+  let stsCalls = 0
+  let err
+  try {
+    await oa.renewOfficeAceCredential(cred, async () => { stsCalls += 1; return new Response("{}", { status: 200 }) })
+  } catch (e) {
+    err = e
+  }
+  assert.equal(stsCalls, 0)
+  assert.equal(err?.signIn, "expired")
+  assert.equal(err?.errorCode, "REFRESH_EXPIRED")
+})
+
+test("OfficeAceRefreshState handles deadTokens fast-fail, consumedTokens reuse, tokenReused, stale rejection safety, and rearm", async () => {
+  oa.renewalGates.clear()
+  const state = oa.createOfficeAceRefreshState()
+  const acct = "iam::d1:user:hwState"
+
+  // 1. tokenReused: server returned same refresh_token → must NOT mark consumed
+  const r1 = state.recordSuccess(acct, "T1", { refresh_token: "T1", expires_at: "2031-01-01T00:00:00Z" })
+  assert.equal(r1.tokenReused, true)
+  assert.equal(state.preCheck(acct, "T1").action, "proceed")
+
+  // 2. Normal rotation T1 → T2 marks T1 consumed; presenting T1 reuses T2 cred cleanly
+  const credT2 = { access_key_id: "AK-T2", refresh_token: "T2", expires_at: "2031-01-01T00:00:00Z" }
+  const r2 = state.recordSuccess(acct, "T1", credT2)
+  assert.equal(r2.tokenReused, false)
+  const reuse = state.preCheck(acct, "T1")
+  assert.equal(reuse.action, "reuse")
+  assert.equal(reuse.cred.access_key_id, "AK-T2")
+
+  // 3. Stale rejection on T1 must NOT break the chain for already-rotated T2
+  state.recordTerminalFailure(acct, "T1", Object.assign(new Error("STS5.1806"), { signIn: "expired", errorCode: "STS5.1806" }))
+  assert.equal(state.preCheck(acct, "T1").action, "fail")
+  assert.equal(state.preCheck(acct, "T2").action, "proceed")
+
+  // 4. Terminal failure on current T2 breaks chain and fast-fails T2; fresh T3 auto-rearms
+  state.recordTerminalFailure(acct, "T2", Object.assign(new Error("STS5.1806"), { signIn: "expired", errorCode: "STS5.1806" }))
+  const failT2 = state.preCheck(acct, "T2")
+  assert.equal(failT2.action, "fail")
+  assert.equal(failT2.error.signIn, "expired")
+  assert.equal(state.preCheck(acct, "T3").action, "proceed", "fresh re-login token auto-rearms broken chain")
+
+  // 5. End-to-end through OfficeAceAuthPlugin: dead token fast-fails without repeating STS calls, and re-login rearms
+  const { record: rec1 } = await officeAceAuthRecord({}, "iam::d1:user:hwFastFail")
+  let stsCalls = 0
+  let allowSuccess = false
+  const freshToken = oaRefreshToken({ principal_urn: "iam::d1:user:hwFastFail", jti: "FRESH-LOGIN" })
+  const { fetcher } = oaFetcher(officeAceLoginFetch((url) => {
+    if (url === x.STS_TOKEN_ENDPOINT) {
+      stsCalls += 1
+      if (!allowSuccess) {
+        return new Response(JSON.stringify({ error_code: "STS5.1806", error_msg: "refresh token has been used" }), { status: 400 })
+      }
+      return new Response(stsBody("AK-REARMED", freshToken, oaIdToken("iam::d1:user:hwFastFail", "rearmed")), { status: 200 })
+    }
+    if (url === OA_PERMISSION_URL) return oaMaasAnswer("ak-r", "as-r")
+    return new Response("{}", { status: 200 })
+  }))
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  await assert.rejects(() => plugin.auth.refresh(rec1), (e) => e.signIn === "expired")
+  assert.equal(stsCalls, 1)
+  // Second refresh attempt with the same dead token fast-fails locally (0 extra STS calls!)
+  await assert.rejects(() => plugin.auth.refresh(rec1), (e) => e.signIn === "expired")
+  assert.equal(stsCalls, 1, "dead token must fast-fail without hitting STS again")
+
+  // Re-login rearms the account so subsequent refresh succeeds
+  allowSuccess = true
+  const loginFlow = await plugin.auth.methods[0].authorize()
+  const loginOut = await loginFlow.callback()
+  assert.equal(loginOut.type, "success")
+  const refreshed = await plugin.auth.refresh({
+    type: "oauth",
+    access: loginOut.access,
+    refresh: loginOut.refresh,
+    expires: loginOut.expires,
+    accountId: loginOut.accountId,
+    uid: loginOut.uid,
+  })
+  assert.equal(JSON.parse(refreshed.access).access, "AK-REARMED")
+})
+
+test("concurrent missing MaaS Basic key healing is single-flight per account", async () => {
+  oa.renewalGates.clear()
+  const { record } = await officeAceAuthRecord({ modelAppKey: "", modelAppSecret: "" }, "iam::d1:user:hwSingleFlight")
+  let permCalls = 0
+  const { fetcher } = oaFetcher(async (url) => {
+    if (url === OA_PERMISSION_URL) {
+      permCalls += 1
+      await new Promise((r) => setTimeout(r, 20))
+      return oaMaasAnswer("sf-ak", "sf-as")
+    }
+    if (url.includes("/v2/models")) return Response.json({ data: [{ id: "glm-5.3", name: "GLM-5.3" }] })
+    if (url.includes("/v1/model-token-rates")) return Response.json([{ model_name: "glm-5.3", cost_coefficient: 1 }])
+    return undefined
+  })
+  const sets = []
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient(sets) }, { fetch: fetcher })
+  const cfg = { provider: {} }
+  await plugin.config(cfg)
+  await Promise.all([
+    plugin.provider.models(cfg.provider.officeace, { auth: record }),
+    plugin.auth.loader(async () => record),
+  ])
+  assert.equal(permCalls, 1, "concurrent models() + loader() must share one client-permission-validate call")
+  assert.equal(sets.length, 1)
+  assert.equal(JSON.parse(sets[0].body.access).modelAppKey, "sf-ak")
+})
+
+

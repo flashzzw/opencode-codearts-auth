@@ -219,10 +219,16 @@ rate), shown as `DeepSeek-V4.1-Flash-1017`, not folded into `DeepSeek-V4.1-Flash
 ## OfficeAce (the second provider)
 
 **Signing in.** Select **Sign in with Huawei Cloud** on the OfficeAce card to use OfficeAce's
-Huawei Cloud OAuth client (`pdp5_for_agentarts`). After you sign in in the browser, Huawei Cloud
-redirects to the OfficeAce callback and the plugin finishes automatically by polling for the
-authorization code. New sign-ins save a `pdp5_for_agentarts` record under `officeace`. The two
-cards keep separate records and refresh tokens. Signing in is what creates an OfficeAce record.
+Huawei Cloud OAuth client (`pdp5_for_agentarts`), or **Switch Huawei Cloud Account** to clear the
+browser's current Huawei Cloud SSO session via `/authui/logout?service=...` before signing in to
+another account. After you sign in in the browser, Huawei Cloud redirects to the OfficeAce callback
+and the plugin polls for the authorization code with exponential backoff on rate limits
+(`429` / `503` / `AgentArts.1100011`) and recovery across transient network errors. The plugin
+exchanges the code at STS (PKCE + DPoP with automatic `STS5.1804` server-`Date` clock-skew retry)
+and reads the MaaS Basic credentials and account identity once from `client-permission-validate`
+(failing clearly if the account is banned with `AgentArts.11000006` or has not yet provisioned
+OfficeAce/MaaS with `model_auth_info`). Each card signs in on its own and returns a single record
+for host persistence; CodeArts sign-in never calls OfficeAce's CLAW endpoint.
 
 **From `officeace-auth`.** That package's records are read unchanged: the account is under the
 same provider id and its `access` field holds the same JSON (`modelAppKey`, `securityToken`,
@@ -239,11 +245,18 @@ the phone `officeace-auth` 0.1.14 and later stored — and a value computed from
 only filled in when the record has none. A new sign-in uses the vendor account ID when available,
 with the ID token's subject as a fallback.
 
-**A record is renewed only with its own refresh token.** The unit of coordination is the refresh
-chain: the OAuth client a token was issued to plus the token's lineage (a rotation keeps its
-parent's, so a record still holding the spent token is known to be on the same chain). Each card's
-record holds its own refresh token, from its own sign-in, so it is a chain of its own and spends
-its own token however many hooks ask.
+**A record is renewed only with its own refresh token.** Routine STS renewal is strictly decoupled
+from the MaaS data plane: it never calls `client-permission-validate`, preserving existing MaaS
+Basic credentials while persisting the freshly rotated single-use refresh token immediately. It
+uses a dynamic refresh lead (25% of STS lifetime, clamped to 10–30 minutes; 30 minutes default),
+tracks the 30-day `refreshExpiresAt`, self-heals `STS5.1804` DPoP clock skew once without marking
+the account expired, and maintains a per-account refresh-token state machine (`deadTokens` vs
+`consumedTokens`, `tokenReused` preservation, automatic `rearm` on re-login) so dead or already
+rotated tokens never cause retry loops. The unit of coordination is the refresh chain: the OAuth
+client a token was issued to plus the token's lineage (a rotation keeps its parent's, so a record
+still holding the spent token is known to be on the same chain). Each card's record holds its own
+refresh token, from its own sign-in, so it is a chain of its own and spends its own token however
+many hooks ask.
 An `officeace-auth` record beside a CodeArts record holds a token from another issuer
 (`pdp5_for_agentarts` against `codearts-agent`), so it is another chain: it spends its own token,
 keeps its own MaaS pair, and a renewal that fails fails — it is never handed another record's
@@ -261,10 +274,13 @@ in. Names carry the account's multiplier (`GLM-5.3 · x0.18`), and the vendor's 
 
 **Requests.** MaaS wants `Authorization: Basic base64(appKey:appSecret)`; the plugin rewrites the
 SDK's Bearer header, strips the `officeace/` model prefix, and sends the request to the MaaS base
-the account's own credential names (official direct when it names none). A `401` (or a `4xx`
-naming the Basic pair) renews the credential once and sends it again — but only when the renewal
-changed the pair; the same pair would get the same refusal. An account that signed in without
-opening MaaS gets a `400` saying so, not an empty Basic header sent upstream.
+the account's own credential names (official direct when it names none). On a `401` (or `APIG.1009`
+rejecting the Basic pair), recovery is two-tier: if the STS triple is still fresh, the plugin
+re-fetches the MaaS Basic pair via single-flight `client-permission-validate` without spending an
+STS refresh token; if STS is near/past expiry (or the Basic pair did not change), it renews STS
+and persists the rotated refresh token immediately before attempting to refresh the MaaS pair, and
+retries chat only when the Basic pair actually changed. An account that signed in without opening
+MaaS gets a `400` saying so, not an empty Basic header sent upstream.
 
 **Usage and check-in.** Usage, model credit rates and daily check-in use the account's gateway
 (`model_api_url_base` saved at sign-in). If the record has no gateway, they use
@@ -396,13 +412,19 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   留给用户自己领；没报名该赛事的账号，赛事签到不可领，会被跳过，普通每日签到仍照常领取，
   日期取自服务端活动列表的 `extra.endTime`，代码里没有写死，活动结束后自然不再领取，
   在 **设置 → 用量 → Plugins** 打开「每日自动签到」即可。
-- **OfficeAce（第二个供应商）**使用 OfficeAce 自己的华为云登录（`pdp5_for_agentarts`，浏览器登录后自动回跳）。
-  插件轮询 OfficeAce 授权码，成功后在 OfficeAce 卡片写入 `pdp5_for_agentarts` 记录。两张卡各自保存记录与 refresh token。
+- **OfficeAce（第二个供应商）**使用 OfficeAce 自己的华为云登录（`pdp5_for_agentarts`，浏览器登录后自动回跳），
+  同时提供 **Switch Huawei Cloud Account**（通过 `/authui/logout?service=...` 先退出当前华为云 SSO 会话再登录，方便多账号切换）。
+  轮询授权码支持 `AgentArts.11000009` 未就绪、`429`/`503`/`AgentArts.1100011` 指数退避（5s→60s）与瞬时网络异常续轮询；
+  登录后调用一次 `client-permission-validate` 获取 MaaS 网关 Basic 凭据与账号身份，对封禁账号（`AgentArts.11000006`）
+  与尚未开通服务的账号（响应不含 `model_auth_info`）直接给出明确中文引导。两张卡各自登录并由宿主单点落盘，CodeArts 登录不触发 OfficeAce 权限校验。
   旧 `officeace-auth` 记录继续用 `pdp5_for_agentarts` 续期，本插件早期签发的 `codearts-agent` 形状 OfficeAce 记录继续用原客户端续期。
 - **账号名与续期边界**：`accountId` 用厂商自己的稳定 id（IAM 域名 id，与老 `officeace-auth` 记录里的一致），
   **绝不是打码手机号**（#483、magpie#4416；magpie 把用户给账号起的名字、代理、网关 key 都挂在 `accountId` 上，
   手机号只出现在 `usage().user`）。续期不会重命名账号：记录里已有的 `accountId`/`uid` 原样保留（域名 id，或
   `officeace-auth` 0.1.14 存下的手机号），只在该值为空时才补一个。新登录使用厂商的账号 ID，缺失时使用 ID token 的 `sub`。
+  常规 STS 续期与数据面彻底解耦：绝不调用 `client-permission-validate`，保留原有 MaaS Basic 凭据并立即返回新轮换的 refresh token；
+  支持 25% 动态提前量（10–30 分钟，默认 30 分钟）、30 天 `refreshExpiresAt` 到期判断、`STS5.1804` DPoP 时钟偏移对齐自动重试（绝不误标登录失效）
+  以及按账号区分 `deadTokens`/`consumedTokens` 与 `tokenReused` 的防死链复发状态机（重新登录自动 `rearm`）。
   续期只花**这条记录自己的 refresh token**：协调单位是「refresh chain = 签发它的 OAuth 客户端 + token 的血缘」
   （轮换后的新 token 记在父 token 同一血缘上，仍算同一条链）。
   每条记录持有自己的 token 和 MaaS 凭据，**续期只写被续的那条记录**（`auth.set` 会把不存在的账号创建出来），
@@ -414,8 +436,9 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   另一个客户端续期就作废这一份）**只回退静态表，不当登录失效**：这条读的是 MaaS 的 Basic 对子，聊天会自己续期后照常
   200，真失效由聊天、用量与签到各自的 401 / `signIn: "expired"` 去说。
 - **OfficeAce 的请求**：MaaS 要 `Authorization: Basic base64(appKey:appSecret)`，插件把 SDK 的 Bearer 改写掉，
-  去掉 `officeace/` 前缀，发到凭据里自带的 MaaS 地址（为空时用官方直连）。`401`（或 4xx 但报文点名这对 Basic 凭据）
-  会先续期一次再重发，**但只有续期真的换了这对凭据时才重发**。已登录但没开通 MaaS 的账号会得到一条说清原因的 `400`，
+  去掉 `officeace/` 前缀，发到凭据里自带的 MaaS 地址（为空时用官方直连）。`401`（或 `APIG.1009` 拒绝 Basic 凭据）
+  采用两级自愈：STS 仍新鲜时先单飞调用 `client-permission-validate` 重拉 MaaS Basic 对子（零消耗 STS `refresh_token`）；
+  若 STS 临期/失效或 Basic 对子未变化，则先续期 STS 并**立即持久化新 `refresh_token`** 再补拉 Basic 对子，**且只有 Basic 对子真的变化时才重发聊天**。已登录但没开通 MaaS 的账号会得到一条说清原因的 `400`，
   不会把空的 Basic 头发给上游。
 - **OfficeAce 的用量与签到**走账号专属网关，积分倍率同样走该网关。记录里的 `model_api_url_base` 为空时回退到
   `https://officeace.cn-southwest-2.huaweicloud-agentarts.com`。`/v1/subscription` 中所有未过期套餐桶（`skus[].quotas`）和活动桶（`bonus_skus`）
