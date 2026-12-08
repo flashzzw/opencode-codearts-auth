@@ -928,6 +928,44 @@ async function saveRecord(client, id, body, service) {
 }
 
 /**
+ * Run fn(stored) holding magpie's renewal lock of the account (client.auth.lock),
+ * stored being its record as saved now. A renewal in a request is made under it:
+ * another host of magpie's (one restarted while the old one finishes its calls,
+ * a CLI's) renews the same record under it, and STS, which spends a refresh
+ * token once, turned the account away when both spent it (plugins#332). Without
+ * one (OpenCode, a magpie before it, whose client answers a method it lacks
+ * with a stub that never calls fn, or a lock that failed before fn ran) fn runs
+ * as before, with nothing stored. magpie's auth.refresh holds the lock already.
+ */
+async function inLock(client, id, fn) {
+  const lock = client?.auth?.lock
+  if (typeof lock !== "function") return fn(undefined)
+  let ran = false
+  let out
+  try {
+    await lock.call(client.auth, { path: { id } }, async (stored) => {
+      ran = true
+      out = await fn(stored)
+    })
+  } catch (e) {
+    if (ran) throw e
+  }
+  return ran ? out : fn(undefined)
+}
+
+/**
+ * The credential in `stored` when another renewal saved it after `spent`'s was
+ * read: a refresh token other than `spent`, and not one a renewal here spent
+ * with its save still to come (unsavedRecords). null otherwise.
+ */
+function renewedElsewhere(stored, spent, credentialOf) {
+  const c = stored ? credentialOf(stored) : null
+  const token = firstOf(c?.refresh_token)
+  if (!c?.access_key_id || !token || token === firstOf(spent?.refresh_token) || unsavedRecords.has(token)) return null
+  return c
+}
+
+/**
  * Renewals whose save failed (saveRecord), by the refresh token each spent:
  * while the store still holds that token, the record is saved again at the
  * account's next use. Another renewal saved meanwhile stands.
@@ -4088,10 +4126,21 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
             if (first.stored) return first.stored
             const base = credentialOf(first.latest) ?? cred
             try {
-              const next = await renewOnce(base)
-              cred = next
-              account = await persistCredential(client, first.latest ?? account, next)
-              return next
+              // under the account's renewal lock (inLock): the record another
+              // host renewed and saved meanwhile is taken, not spent again;
+              // the renewal is shared (renewOnce) only once the lock is held
+              return await inLock(client, PROVIDER, async (stored) => {
+                const theirs = renewedElsewhere(stored, base, credentialOf)
+                if (theirs) {
+                  cred = theirs
+                  account = stored
+                  return theirs
+                }
+                const next = await renewOnce(base)
+                cred = next
+                account = await persistCredential(client, first.latest ?? account, next)
+                return next
+              })
             } catch (e) {
               if (!isPermanentRefreshFailure(e)) return null
               // The token was spent a moment ago by someone else: theirs stands.
@@ -5084,7 +5133,10 @@ async function fetchOfficeAceUsage(cred, fetcher = fetch) {
   const r = await officeAceSigned(cred, `${officeAceGatewayOf(cred)}${OA_SUBSCRIPTION_PATH}`, "GET", undefined, fetcher)
   if (!r.ok) {
     const detail = r.text.trim().slice(0, 200)
-    throw new Error(`订阅查询失败：HTTP ${r.status}${detail === "" ? "" : `：${detail}`}`)
+    throw Object.assign(
+      new Error(`订阅查询失败：HTTP ${r.status}${detail === "" ? "" : `：${detail}`}`),
+      { status: r.status },
+    )
   }
   let j
   try {
@@ -5299,21 +5351,56 @@ function basicAuthorization(cred) {
 
 const oaBasicFingerprint = (cred) => `${cred?.model_app_key ?? ""}:${cred?.model_app_secret ?? ""}:${cred?.maas_base_url ?? ""}`
 
+const OA_QUOTA_PROBE_TTL_MS = 15_000
+
+/** Does a parsed `/v1/subscription` response report zero remaining points? */
+function isOfficeAceUsageExhausted(usage) {
+  const total = Array.isArray(usage?.windows)
+    ? usage.windows.find((w) => w?.name === OA_TOTAL_WINDOW)
+    : undefined
+  if (!total) return false
+  if (typeof total.limit === "number" && total.limit > 0 && typeof total.amount === "number") {
+    return total.amount >= total.limit
+  }
+  return typeof total.used === "number" && total.used >= 100
+}
+
 /** Is this 4xx the gateway refusing the Basic pair itself? */
 function isOfficeAceBasicRejection(status, text) {
-  if (status === 401 || status === 403) return true
+  if (status === 401) return true
   if (status < 400 || status >= 500) return false
   return /APIG\.1009|invalid.*(app|key|secret)|appkey|app_key/i.test(text ?? "")
 }
 
 /**
+ * Normalize either the structured `{ outcome, credential, error }` recovery
+ * result or a legacy bare credential/undefined return from `renew()`.
+ */
+function normalizeOfficeAceRenewResult(result, before) {
+  if (!result) return { outcome: "unreadable", credential: undefined, error: undefined }
+  if (typeof result === "object" && typeof result.outcome === "string") return result
+  return {
+    outcome: oaBasicFingerprint(result) !== before ? "changed" : "unchanged",
+    credential: result,
+    error: undefined,
+  }
+}
+
+/**
  * One chat request to OfficeAce's MaaS: Bearer is rewritten to Basic, the
  * provider prefix stripped. A 401 (or the gateway naming the Basic pair)
- * renews the credential once and sends the request again — but only when the
- * renewal actually changed the pair; retrying the same pair would just be the
- * same refusal with more latency.
+ * heals/renews the credential once and sends the request again — but only when
+ * the renewal actually changed the pair; retrying the same pair would just be
+ * the same refusal with more latency.
+ *
+ * When Huawei MaaS rejects a 0-credit account with HTTP 401 `APIG.1009` even
+ * though the STS sign-in is still alive, forwarding a headerless 401 would
+ * make magpie mark the account as lapsed ("登录已失效"). Explicit
+ * `X-Magpie-Sign-In` headers and an on-demand `/v1/subscription` probe separate
+ * exhausted credits (429 + kept) and transient outages (503 + kept) from true
+ * sign-in expiry (401 + expired).
  */
-async function officeAceChatFetch({ input, init, credential, renew, fetcher = fetch }) {
+async function officeAceChatFetch({ input, init, credential, renew, probeQuota, onSuccess, fetcher = fetch }) {
   const req = input instanceof Request ? input : null
   const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (req?.url ?? "")
   let body = init?.body
@@ -5335,32 +5422,137 @@ async function officeAceChatFetch({ input, init, credential, renew, fetcher = fe
     })
 
   const response = await call(credential)
-  if (response.ok) return response
+  if (response.ok) {
+    onSuccess?.()
+    return response
+  }
 
   const text = await response.text().catch(() => "")
   let status = response.status
   let said = text
   let renewal = "not-attempted"
-  if (renew && (status === 401 || isOfficeAceBasicRejection(status, said))) {
+  let activeCred = credential
+  let renewError
+  const basicRejectedInitially = isOfficeAceBasicRejection(status, said)
+
+  if (renew && basicRejectedInitially) {
     const before = oaBasicFingerprint(credential)
-    let renewed
+    let rawRenew
     try {
-      renewed = await renew()
-    } catch {
-      renewed = undefined
+      rawRenew = await renew()
+    } catch (e) {
+      rawRenew = e?.signIn === "expired" || e?.banned
+        ? { outcome: "expired", error: e }
+        : { outcome: "transient-error", error: e }
     }
-    if (!renewed) renewal = "unreadable"
-    else if (oaBasicFingerprint(renewed) !== before) {
+    const recovered = normalizeOfficeAceRenewResult(rawRenew, before)
+    renewError = recovered.error
+    if (recovered.credential) activeCred = recovered.credential
+    if (recovered.outcome === "changed" && recovered.credential && oaBasicFingerprint(recovered.credential) !== before) {
       renewal = "changed"
-      const retry = await call(renewed)
-      if (retry.ok) return retry
+      const retry = await call(recovered.credential)
+      if (retry.ok) {
+        onSuccess?.()
+        return retry
+      }
       status = retry.status
       said = await retry.text().catch(() => "")
     } else {
-      renewal = "unchanged"
+      renewal = recovered.outcome
     }
   }
 
+  // True terminal auth failure (STS invalid_grant/STS5.1806 or banned account).
+  if (renewal === "expired") {
+    const reason = renewError?.banned ? renewError.message : officeAceDiagnose(401, "expired")
+    return Response.json(
+      {
+        error: {
+          type: "authentication_error",
+          message: `OfficeAce（华为 MaaS）返回 HTTP ${status}：${said.slice(0, 200)}（${reason}）`,
+          provider_status: status,
+          credential_rejected: true,
+          renewal_outcome: renewal,
+        },
+      },
+      { status: 401, headers: { "X-Magpie-Sign-In": "expired" } },
+    )
+  }
+
+  // Transient recovery outage (e.g. CLAW 503/timeout after valid STS): keep sign-in.
+  if (renewal === "transient-error") {
+    return Response.json(
+      {
+        error: {
+          type: "provider_error",
+          message:
+            `OfficeAce（华为 MaaS）返回 HTTP ${status}：${said.slice(0, 200)}（${officeAceDiagnose(status, renewal)}）`,
+          provider_status: status,
+          credential_rejected: isOfficeAceBasicRejection(status, said),
+          renewal_outcome: renewal,
+        },
+      },
+      { status: 503, headers: { "X-Magpie-Sign-In": "kept" } },
+    )
+  }
+
+  // Live STS confirmed (Basic pair unchanged at CLAW, or retried new Basic pair
+  // still rejected as Basic rejection): probe subscription credits so 0-balance
+  // APIG.1009 is surfaced as quota exhaustion (429 + kept), never lapsed sign-in.
+  const basicRejectedNow = isOfficeAceBasicRejection(status, said)
+  if (basicRejectedNow && (renewal === "unchanged-live" || (renewal === "changed" && probeQuota))) {
+    const probe = probeQuota ? await probeQuota(activeCred) : null
+    if (probe?.state === "exhausted") {
+      return Response.json(
+        {
+          error: {
+            type: "insufficient_quota",
+            code: "OfficeAceQuotaExhausted",
+            message:
+              `OfficeAce 积分已用完（上游返回 HTTP ${status}：${said.slice(0, 200)}；登录态有效，请等待每日签到或切换其他账号）`,
+            provider_status: status,
+            credential_rejected: false,
+            quota_exhausted: true,
+            renewal_outcome: renewal,
+          },
+        },
+        { status: 429, headers: { "X-Magpie-Sign-In": "kept" } },
+      )
+    }
+    if (probe?.state === "unauthorized") {
+      return Response.json(
+        {
+          error: {
+            type: "authentication_error",
+            message:
+              `OfficeAce（华为 MaaS）返回 HTTP ${status}：${said.slice(0, 200)}（${officeAceDiagnose(401, "expired")}）`,
+            provider_status: status,
+            credential_rejected: true,
+            renewal_outcome: "expired",
+          },
+        },
+        { status: 401, headers: { "X-Magpie-Sign-In": "expired" } },
+      )
+    }
+    const reason = probe?.state === "error"
+      ? "登录态有效，但余额确认暂不可用且华为 MaaS 拒绝了当前凭据，请稍后重试"
+      : "登录态有效，但华为 MaaS 拒绝了当前 Basic 凭据（未标记登录失效）"
+    return Response.json(
+      {
+        error: {
+          type: "provider_error",
+          message: `OfficeAce（华为 MaaS）返回 HTTP ${status}：${said.slice(0, 200)}（${reason}）`,
+          provider_status: status,
+          credential_rejected: true,
+          renewal_outcome: renewal,
+        },
+      },
+      { status: 503, headers: { "X-Magpie-Sign-In": "kept" } },
+    )
+  }
+
+  const outStatus = status >= 400 ? status : 502
+  const headers = !basicRejectedNow && outStatus === 403 ? { "X-Magpie-Sign-In": "kept" } : undefined
   return Response.json(
     {
       error: {
@@ -5368,21 +5560,29 @@ async function officeAceChatFetch({ input, init, credential, renew, fetcher = fe
         message:
           `OfficeAce（华为 MaaS）返回 HTTP ${status}：${said.slice(0, 200)}（${officeAceDiagnose(status, renewal)}）`,
         provider_status: status,
-        credential_rejected: isOfficeAceBasicRejection(status, said),
+        credential_rejected: basicRejectedNow,
         renewal_outcome: renewal,
       },
     },
-    { status: status >= 400 ? status : 502 },
+    headers ? { status: outStatus, headers } : { status: outStatus },
   )
 }
 
 /** One sentence a person can act on. */
 function officeAceDiagnose(status, renewal) {
-  if (status === 401 || status === 403) {
+  if (renewal === "expired") return "登录已失效，请重新登录"
+  if (renewal === "transient-error") return "凭据续期或权限校验暂时不可用，登录态已保留，请稍后重试"
+  if (status === 401) {
     if (renewal === "changed") return "续期后仍然是 401，请重新登录"
     if (renewal === "unchanged") return "凭据没变，重试无意义，请重新登录"
     if (renewal === "unreadable") return "续期失败，请重新登录"
     return "凭据被拒，请重新登录"
+  }
+  if (status === 403) {
+    if (renewal === "not-attempted") return "权限或套餐受限，请求被上游拒绝"
+    if (renewal === "changed") return "续期后仍然是 403，权限或套餐受限"
+    if (renewal === "unchanged") return "凭据未变化且上游返回 403，权限或套餐受限"
+    return "上游返回 403，权限或套餐受限"
   }
   if (status === 404) return "模型名不对，或该模型不在这个账号的套餐里"
   if (status === 429) return "被限流，稍后重试或换账号"
@@ -5834,11 +6034,67 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
   }
   const refreshState = createOfficeAceRefreshState()
   const gatewayHealGates = new Map() // accountKey → Promise
+  const quotaProbeCache = new Map() // accountKey → { at, result } (only caches confirmed exhausted)
+  const quotaProbeGates = new Map() // accountKey → Promise
 
   /** This account's credential, as either shape declares it. */
   const credential = (auth) => officeAceCredentialOf(auth)
   const accountKeyOf = (cred) => officeAceAccountKeyIdentity(cred) || cred?.session_id || cred?.access_key_id || ""
+  const clearQuotaProbe = (cred) => {
+    const key = accountKeyOf(cred)
+    if (key) quotaProbeCache.delete(key)
+  }
+
+  /**
+   * Single-flight on-demand `/v1/subscription` probe to tell whether a live
+   * account's MaaS 401 `APIG.1009` is actually zero-credit exhaustion. Only
+   * confirmed `exhausted` results are cached briefly (cleared on any 2xx chat,
+   * claimed check-in, or non-exhausted usage read); `available` is never
+   * cached so an account that just spent its last points is detected at once.
+   */
+  async function probeOfficeAceQuota(cred) {
+    const key = accountKeyOf(cred)
+    if (key) {
+      const hit = quotaProbeCache.get(key)
+      if (hit && Date.now() - hit.at < OA_QUOTA_PROBE_TTL_MS) return hit.result
+      const inFlight = quotaProbeGates.get(key)
+      if (inFlight) return inFlight
+    }
+    const run = async () => {
+      try {
+        const usage = await fetchOfficeAceUsage(cred, fetcher)
+        const exhausted = isOfficeAceUsageExhausted(usage)
+        const result = { state: exhausted ? "exhausted" : "available", usage }
+        if (key) {
+          if (exhausted) quotaProbeCache.set(key, { at: Date.now(), result })
+          else quotaProbeCache.delete(key)
+        }
+        return result
+      } catch (error) {
+        if (error?.status === 401) return { state: "unauthorized", error }
+        return { state: "error", error }
+      }
+    }
+    if (!key) return run()
+    const promise = run().finally(() => {
+      if (quotaProbeGates.get(key) === promise) quotaProbeGates.delete(key)
+    })
+    quotaProbeGates.set(key, promise)
+    return promise
+  }
   const renewNow = (cred) => renewSharedCredential(cred, () => renewOfficeAceCredential(cred, fetcher))
+  // A renewal in a request (chat's 401, the check-in), saved: made under the
+  // account's renewal lock (inLock), the record another host renewed and saved
+  // meanwhile taken rather than spent again, and shared (renewWithState) only
+  // once the lock is held, so magpie's auth.refresh, holding it, never waits on
+  // one waiting for it.
+  const renewHeld = (cred, prev) => inLock(client, OFFICEACE_PROVIDER, async (stored) => {
+    const theirs = renewedElsewhere(stored, cred, credential)
+    if (theirs) return theirs
+    const next = await renewWithState(cred)
+    if (next) await persistOfficeAceRecord(client, next, prev)
+    return next
+  })
 
   /** Renew STS with per-account dead/consumed token chain protection. */
   async function renewWithState(cred) {
@@ -6160,6 +6416,8 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
               init,
               credential: fresh,
               fetcher,
+              onSuccess: () => clearQuotaProbe(fresh),
+              probeQuota: (activeCred) => probeOfficeAceQuota(activeCred),
               renew: async () => {
                 try {
                   const before = oaBasicFingerprint(fresh)
@@ -6169,24 +6427,58 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
                     const healed = await healGatewayKey(fresh, { force: true })
                     if (healed.changed) {
                       await persistOfficeAceRecord(client, healed.cred, freshRecord ?? stored)
-                      return healed.cred
+                      return { outcome: "changed", credential: healed.cred }
+                    }
+                    if (healed.error?.banned) {
+                      return { outcome: "expired", credential: fresh, error: healed.error }
+                    }
+                    // CLAW accepted the signed STS request and returned the
+                    // exact same Basic pair → STS is live and the pair is not
+                    // stale. Skip Tier 2 so 0-credit APIG.1009 never burns the
+                    // single-use refresh_token.
+                    if (!healed.error && healed.info?.parsed && healed.info?.model_app_key && healed.info?.model_app_secret) {
+                      return { outcome: "unchanged-live", credential: fresh }
+                    }
+                    // Transient CLAW outage (5xx/network) with a fresh STS:
+                    // keep the sign-in without burning the refresh_token.
+                    if (healed.error && healed.error.status !== 401 && healed.error.status !== 403) {
+                      return { outcome: "transient-error", credential: fresh, error: healed.error }
                     }
                   }
-                  // Tier 2: STS is near/past expiry or Tier 1 did not change the pair →
-                  // renew STS and persist the rotated refresh_token IMMEDIATELY before
-                  // any follow-up CLAW call (zero token-loss window).
-                  const rotated = await renewWithState(fresh)
-                  if (!rotated) return undefined
-                  await persistOfficeAceRecord(client, rotated, freshRecord ?? stored)
-                  const healed = await healGatewayKey(rotated, { force: true })
-                  if (healed.changed && oaBasicFingerprint(healed.cred) !== before) {
-                    await persistOfficeAceRecord(client, healed.cred, freshRecord ?? stored)
-                    return healed.cred
-                  }
-                  return rotated
+                  // Tier 2: under the account's renewal lock (inLock), take a
+                  // record another host renewed meanwhile, or renew STS and
+                  // persist the rotated refresh_token IMMEDIATELY before any
+                  // follow-up CLAW call (zero token-loss window).
+                  return await inLock(client, OFFICEACE_PROVIDER, async (lockedStored) => {
+                    const theirs = renewedElsewhere(lockedStored, fresh, credential)
+                    if (theirs) {
+                      return {
+                        outcome: oaBasicFingerprint(theirs) !== before ? "changed" : "unchanged-live",
+                        credential: theirs,
+                      }
+                    }
+                    const rotated = await renewWithState(fresh)
+                    if (!rotated) return { outcome: "transient-error" }
+                    await persistOfficeAceRecord(client, rotated, freshRecord ?? stored)
+                    const healed = await healGatewayKey(rotated, { force: true })
+                    if (healed.error?.banned) {
+                      return { outcome: "expired", credential: rotated, error: healed.error }
+                    }
+                    if (healed.changed && oaBasicFingerprint(healed.cred) !== before) {
+                      await persistOfficeAceRecord(client, healed.cred, freshRecord ?? stored)
+                      return { outcome: "changed", credential: healed.cred }
+                    }
+                    if (healed.error) {
+                      return { outcome: "transient-error", credential: rotated, error: healed.error }
+                    }
+                    return { outcome: "unchanged-live", credential: rotated }
+                  })
                 } catch (e) {
                   log(`续期失败：${e?.message ?? e}`, "warn")
-                  return undefined
+                  if (e?.signIn === "expired" || e?.banned) {
+                    return { outcome: "expired", error: e }
+                  }
+                  return { outcome: "transient-error", error: e }
                 }
               },
             })
@@ -6200,6 +6492,14 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         if (!cred) return { error: "未登录", windows: [] }
         try {
           const u = await fetchOfficeAceUsage(cred, fetcher)
+          const key = accountKeyOf(cred)
+          if (key) {
+            if (isOfficeAceUsageExhausted(u)) {
+              quotaProbeCache.set(key, { at: Date.now(), result: { state: "exhausted", usage: u } })
+            } else {
+              quotaProbeCache.delete(key)
+            }
+          }
           // The phone is a display name, so it goes here only — never into the
           // record's `accountId` (see officeAceIdentityOf).
           const user = firstOf(cred.user_phone, officeAceIdentityOf(cred).accountId)
@@ -6209,7 +6509,11 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
             windows: u.windows,
           }
         } catch (e) {
-          return { error: String(e?.message ?? e).slice(0, 300), windows: [] }
+          return {
+            error: String(e?.message ?? e).slice(0, 300),
+            windows: [],
+            ...(e?.status === 401 ? {} : { signIn: "kept" }),
+          }
         }
       },
 
@@ -6222,14 +6526,16 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
           let use = cred
           if (nearOfficeAceExpiry(cred) && cred.refresh_token) {
             try {
-              use = (await renewWithState(cred)) ?? cred
-              if (use !== cred) await persistOfficeAceRecord(client, use, stored)
+              use = (await renewHeld(cred, stored)) ?? cred
             } catch {
               /* try with what is stored */
             }
           }
           const result = await officeAceCheckin(use, fetcher)
-          if (result.outcome === "claimed") log(`签到：${result.message ?? "已领取"}`)
+          if (result.outcome === "claimed") {
+            clearQuotaProbe(use)
+            log(`签到：${result.message ?? "已领取"}`)
+          }
           return result
         } catch (e) {
           return { outcome: "failed", message: String(e?.message ?? e).slice(0, 300) }
@@ -6260,7 +6566,7 @@ export const _officeace = {
   officeAceCredentialOf, officeAceCredentialRecord, officeAceRecordBody, codeArtsRecordBody,
   officeAceIdentityOf, officeAceMaasBase, officeAceModelEntry, officeAceStaticModels,
   officeAceLiveModels, fetchOfficeAceUsage, officeAceCheckin, officeAceStripPrefix,
-  officeAceChatFetch, officeAceDiagnose, isOfficeAceBasicRejection, oaBasicFingerprint,
+  officeAceChatFetch, officeAceDiagnose, isOfficeAceBasicRejection, isOfficeAceUsageExhausted, oaBasicFingerprint,
   fetchOfficeAceTokenRates, fetchOfficeAceCatalog, fetchOfficeAceMaasInfo, officeAceMaasInfo,
   signOfficeAceV11, oaSdkDate, officeAceSigned, basicAuthorization, isCodeArtsClient,
   renewOfficeAceCredential, renewSharedCredential,

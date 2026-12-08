@@ -6393,4 +6393,281 @@ test("concurrent missing MaaS Basic key healing is single-flight per account", a
   assert.equal(JSON.parse(sets[0].body.access).modelAppKey, "sf-ak")
 })
 
+// ---- OfficeAce 0-credit APIG.1009 vs true sign-in expiry --------------------
+
+test("OfficeAce 0-credit chat 401 APIG.1009 returns 429 + X-Magpie-Sign-In: kept without spending refresh_token, caches briefly, and clears after check-in", async () => {
+  oa.renewalGates.clear()
+  const { record } = await officeAceAuthRecord({
+    expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+  }, "iam::d1:user:hwZeroCredit")
+  let stsCalls = 0
+  let permCalls = 0
+  let subCalls = 0
+  let creditsLeft = 0
+  const { fetcher } = oaFetcher((url) => {
+    if (url.includes("/v2/chat/completions")) {
+      return creditsLeft > 0
+        ? new Response(JSON.stringify({ ok: true }), { status: 200 })
+        : new Response(JSON.stringify({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }), { status: 401 })
+    }
+    if (url === x.STS_TOKEN_ENDPOINT) {
+      stsCalls += 1
+      assert.fail("must not spend STS refresh_token when CLAW confirms STS is live with unchanged Basic pair")
+    }
+    if (url === OA_PERMISSION_URL) {
+      permCalls += 1
+      // Return the exact same Basic pair the credential already carries.
+      return oaMaasAnswer("app-key", "app-secret")
+    }
+    if (url.includes("/v1/subscription/bonus/claim")) {
+      creditsLeft = 50
+      return Response.json({ bonus_skus: [{ activity_name: "每日签到有礼", points: 50 }] })
+    }
+    if (url.includes("/v1/subscription")) {
+      subCalls += 1
+      return Response.json({
+        skus: [{
+          sku_code: "officeace.trial",
+          sku_name: "个人体验版",
+          quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 500 }],
+        }],
+        bonus_skus: [{
+          activity_name: "每日签到有礼",
+          points: 50,
+          current_value: 50 - creditsLeft,
+          expired_time: "2031-01-01T15:59:59Z",
+        }],
+      })
+    }
+    return undefined
+  })
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const loader = await plugin.auth.loader(async () => record)
+
+  const res1 = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+  })
+  assert.equal(res1.status, 429)
+  assert.equal(res1.headers.get("X-Magpie-Sign-In"), "kept")
+  const body1 = await res1.json()
+  assert.equal(body1.error.type, "insufficient_quota")
+  assert.equal(body1.error.code, "OfficeAceQuotaExhausted")
+  assert.equal(body1.error.quota_exhausted, true)
+  assert.doesNotMatch(body1.error.message, /请重新登录/)
+  assert.equal(stsCalls, 0)
+  assert.equal(permCalls, 1)
+  assert.equal(subCalls, 1)
+
+  // Immediate second 401 reuses the short exhausted probe cache (no extra /v1/subscription hit).
+  const res2 = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+  })
+  assert.equal(res2.status, 429)
+  assert.equal(res2.headers.get("X-Magpie-Sign-In"), "kept")
+  assert.equal(subCalls, 1)
+
+  // Daily check-in restores credits and clears the exhausted cache.
+  const claimed = await plugin.auth.checkin(async () => record)
+  assert.equal(claimed.outcome, "claimed")
+  const res3 = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+  })
+  assert.equal(res3.status, 200)
+})
+
+test("OfficeAce chat 401 APIG.1009 with live STS and remaining credits returns 503 + kept without burning refresh_token", async () => {
+  oa.renewalGates.clear()
+  const { record } = await officeAceAuthRecord({
+    expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+  }, "iam::d1:user:hwLiveWithCredits")
+  let stsCalls = 0
+  const { fetcher } = oaFetcher((url) => {
+    if (url.includes("/v2/chat/completions")) {
+      return new Response(JSON.stringify({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }), { status: 401 })
+    }
+    if (url === x.STS_TOKEN_ENDPOINT) {
+      stsCalls += 1
+      assert.fail("must not spend STS refresh_token when CLAW returned 200 with same pair")
+    }
+    if (url === OA_PERMISSION_URL) return oaMaasAnswer("app-key", "app-secret")
+    if (url.includes("/v1/subscription")) {
+      return Response.json({
+        skus: [{
+          sku_code: "officeace.trial",
+          sku_name: "个人体验版",
+          quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 100 }],
+        }],
+      })
+    }
+    return undefined
+  })
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const loader = await plugin.auth.loader(async () => record)
+  const res = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+  })
+  assert.equal(res.status, 503)
+  assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept")
+  const body = await res.json()
+  assert.doesNotMatch(body.error.message, /请重新登录/)
+  assert.equal(stsCalls, 0)
+})
+
+test("OfficeAce chat 401 with truly dead refresh_token (STS5.1806) returns 401 + X-Magpie-Sign-In: expired", async () => {
+  oa.renewalGates.clear()
+  const { record } = await officeAceAuthRecord({
+    expiresAt: new Date(Date.now() - 60_000).toISOString(),
+  }, "iam::d1:user:hwDeadSts")
+  const { fetcher } = oaFetcher((url) => {
+    if (url.includes("/v2/chat/completions")) {
+      return new Response(JSON.stringify({ error_code: "APIG.1009" }), { status: 401 })
+    }
+    if (url === x.STS_TOKEN_ENDPOINT) {
+      return new Response(JSON.stringify({ error_code: "STS5.1806", error_msg: "refresh token has been used" }), { status: 400 })
+    }
+    return undefined
+  })
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const loader = await plugin.auth.loader(async () => record)
+  const res = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+  })
+  assert.equal(res.status, 401)
+  assert.equal(res.headers.get("X-Magpie-Sign-In"), "expired")
+  const body = await res.json()
+  assert.equal(body.error.type, "authentication_error")
+  assert.match(body.error.message, /请重新登录/)
+})
+
+test("OfficeAce non-credential business 403 skips renewal, sets X-Magpie-Sign-In: kept, and does not misreport 401/re-login", async () => {
+  oa.renewalGates.clear()
+  const { record } = await officeAceAuthRecord({
+    expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+  }, "iam::d1:user:hwBiz403")
+  let permCalls = 0
+  let stsCalls = 0
+  const { fetcher } = oaFetcher((url) => {
+    if (url.includes("/v2/chat/completions")) {
+      return new Response(JSON.stringify({ error_code: "OfficeAce.11020001", error_msg: "forbidden" }), { status: 403 })
+    }
+    if (url === OA_PERMISSION_URL) { permCalls += 1; return oaMaasAnswer("app-key", "app-secret") }
+    if (url === x.STS_TOKEN_ENDPOINT) { stsCalls += 1; return new Response("{}", { status: 200 }) }
+    return undefined
+  })
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const loader = await plugin.auth.loader(async () => record)
+  const res = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+  })
+  assert.equal(res.status, 403)
+  assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept")
+  const body = await res.json()
+  assert.equal(body.error.renewal_outcome, "not-attempted")
+  assert.doesNotMatch(body.error.message, /仍然是 401|请重新登录/)
+  assert.equal(permCalls, 0)
+  assert.equal(stsCalls, 0)
+})
+
+test("OfficeAce transient CLAW 503 during Tier 1 or Tier 2 returns 503 + X-Magpie-Sign-In: kept", async () => {
+  oa.renewalGates.clear()
+  // Tier 1 fresh STS + CLAW 503 → 0 STS calls, 503 + kept
+  {
+    const { record } = await officeAceAuthRecord({
+      expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+    }, "iam::d1:user:hwClaw503T1")
+    let stsCalls = 0
+    const { fetcher } = oaFetcher((url) => {
+      if (url.includes("/v2/chat/completions")) return new Response(JSON.stringify({ error_code: "APIG.1009" }), { status: 401 })
+      if (url === OA_PERMISSION_URL) return new Response("claw down", { status: 503 })
+      if (url === x.STS_TOKEN_ENDPOINT) { stsCalls += 1; assert.fail("must not burn STS on transient CLAW 503") }
+      return undefined
+    })
+    const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+    const loader = await plugin.auth.loader(async () => record)
+    const res = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+    })
+    assert.equal(res.status, 503)
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept")
+    assert.equal(stsCalls, 0)
+  }
+
+  // Tier 2 expired STS + STS ok + CLAW 503 → 503 + kept
+  {
+    const { record } = await officeAceAuthRecord({
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    }, "iam::d1:user:hwClaw503T2")
+    const rotated = oaRefreshToken({ principal_urn: "iam::d1:user:hwClaw503T2", jti: "T2-503" })
+    const { fetcher } = oaFetcher((url) => {
+      if (url.includes("/v2/chat/completions")) return new Response(JSON.stringify({ error_code: "APIG.1009" }), { status: 401 })
+      if (url === x.STS_TOKEN_ENDPOINT) return new Response(stsBody("AK-T2-503", rotated), { status: 200 })
+      if (url === OA_PERMISSION_URL) return new Response("claw down", { status: 503 })
+      return undefined
+    })
+    const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+    const loader = await plugin.auth.loader(async () => record)
+    const res = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+    })
+    assert.equal(res.status, 503)
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept")
+  }
+})
+
+test("OfficeAce concurrent 0-credit 401s coalesce /v1/subscription probe and usage 503 returns signIn: kept", async () => {
+  oa.renewalGates.clear()
+  const { record } = await officeAceAuthRecord({
+    expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+  }, "iam::d1:user:hwConcurrentZero")
+  let subCalls = 0
+  const { fetcher } = oaFetcher(async (url) => {
+    if (url.includes("/v2/chat/completions")) {
+      return new Response(JSON.stringify({ error_code: "APIG.1009" }), { status: 401 })
+    }
+    if (url === OA_PERMISSION_URL) return oaMaasAnswer("app-key", "app-secret")
+    if (url.includes("/v1/subscription")) {
+      subCalls += 1
+      await new Promise((r) => setTimeout(r, 25))
+      return Response.json({
+        skus: [{
+          sku_code: "officeace.trial",
+          sku_name: "个人体验版",
+          quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 500 }],
+        }],
+      })
+    }
+    return undefined
+  })
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const loader = await plugin.auth.loader(async () => record)
+  const responses = await Promise.all([1, 2, 3].map(() =>
+    loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+    }),
+  ))
+  assert.equal(subCalls, 1, "concurrent 0-credit 401s must share one /v1/subscription probe")
+  for (const res of responses) {
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept")
+  }
+
+  // auth.usage transient 503 explicitly keeps sign-in.
+  const downPlugin = await OfficeAceAuthPlugin({ client: oaClient() }, {
+    fetch: oaFetcher((url) => url.includes("/v1/subscription") ? new Response("down", { status: 503 }) : undefined).fetcher,
+  })
+  const u = await downPlugin.auth.usage(async () => record)
+  assert.equal(u.signIn, "kept")
+  assert.match(u.error, /HTTP 503/)
+})
+
+
 
