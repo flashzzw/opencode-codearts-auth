@@ -255,7 +255,8 @@ phone: magpie hangs a user's own name for the account, its proxy and a gateway k
 renames an account: the stored `accountId` and `uid` stand exactly as written — the domain id, or
 the phone `officeace-auth` 0.1.14 and later stored — and a value computed from the credential is
 only filled in when the record has none. A new sign-in uses the vendor account ID when available,
-with the ID token's subject as a fallback.
+with the ID token's subject as a fallback. If the record has no phone, a usage refresh reads
+and masks it from Huawei Cloud IAM. The usage card shows the account ID if the lookup fails.
 
 **A record is renewed only with its own refresh token.** Routine STS renewal is strictly decoupled
 from the MaaS data plane: it never calls `client-permission-validate`, preserving existing MaaS
@@ -445,6 +446,7 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   **绝不是打码手机号**（#483、magpie#4416；magpie 把用户给账号起的名字、代理、网关 key 都挂在 `accountId` 上，
   手机号只出现在 `usage().user`）。续期不会重命名账号：记录里已有的 `accountId`/`uid` 原样保留（域名 id，或
   `officeace-auth` 0.1.14 存下的手机号），只在该值为空时才补一个。新登录使用厂商的账号 ID，缺失时使用 ID token 的 `sub`。
+  记录缺少手机号时，OfficeAce 在刷新用量时从华为云 IAM 读取并打码。取不到手机号时，用量卡片显示账号 ID。
   常规 STS 续期与数据面彻底解耦：绝不调用 `client-permission-validate`，保留原有 MaaS Basic 凭据并立即返回新轮换的 refresh token；
   支持 25% 动态提前量（10–30 分钟；缺少 `issued_at` 时默认 10 分钟）、以 refresh token 的 JWT `exp` 作为 30 天会话硬上限
   （而不是 STS 响应里会滑动的 30 天 TTL，JWT 通常早约两天）、最后 10 分钟内若 STS 能覆盖会话上限则跳过计划续期、`STS5.1804` DPoP 时钟偏移对齐自动重试（绝不误标登录失效）

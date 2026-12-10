@@ -3456,10 +3456,42 @@ test("an account signed in through officeace-auth is read as it is, no second si
   assert.equal(usage.plan, "个人体验版")
   assert.equal(usage.user, "189****8051")
   assert.equal(usage.windows.length, 5)
+  assert.equal(seen.length, 1, "a stored phone needs no IAM lookup")
   assert.match(
     seen[0].headers.get("authorization"),
     /^V11-HMAC-SHA256 Credential=HSTAOZ3JN3WWYF3L\/\d{8}\/cn-southwest-2\/apic, SignedHeaders=/,
   )
+})
+
+test("OfficeAce usage fills in a missing display phone and falls back if IAM refuses", async () => {
+  const { record } = await officeAceAuthRecord({ user_phone: undefined }, "iam::d1:user:hw-phone-backfill")
+  const principal = "pid-officeace-phone-backfill"
+  const deniedPrincipal = "pid-officeace-phone-denied"
+  const iamPhone = ["0086", "138", "0013", "8000"].join("-")
+  const withPrincipal = (principal_id) => ({ ...record, refresh: oaRefreshToken({ principal_id }) })
+  const { fetcher, seen } = oaFetcher((url) => {
+    if (url === x.IAM_USER_URL(principal)) return Response.json({ user: { phone: iamPhone } })
+    if (url === x.IAM_USER_URL(deniedPrincipal)) return new Response(null, { status: 403 })
+    if (url.includes("/v1/subscription")) return Response.json(officeAceSubscriptionBody())
+    assert.fail(`Unexpected OfficeAce usage request: ${url}`)
+  })
+  const writes = []
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient(writes) }, { fetch: fetcher })
+
+  assert.equal((await plugin.auth.usage(async () => withPrincipal(principal))).user, "138****8000")
+  assert.equal((await plugin.auth.usage(async () => withPrincipal(principal))).user, "138****8000")
+  const deniedRecord = withPrincipal(deniedPrincipal)
+  const denied = await plugin.auth.usage(async () => deniedRecord)
+  assert.equal(denied.user, OA_TEST_ACCOUNT_ID)
+  assert.equal(denied.windows.length, 5)
+  assert.deepEqual(seen.filter(({ url }) => url.startsWith(x.IAM_HOST)).map(({ url }) => url), [
+    x.IAM_USER_URL(principal), x.IAM_USER_URL(deniedPrincipal),
+  ])
+  assert.equal(writes.length, 0, "looking up a display name does not rewrite the saved sign-in")
+
+  const codeArtsLookup = oaFetcher(() => Response.json({ user: { phone: iamPhone } }))
+  assert.equal(await x.fetchAccountPhone(oa.officeAceCredentialOf(deniedRecord), codeArtsLookup.fetcher), "138****8000")
+  assert.equal(codeArtsLookup.seen.length, 1, "an OfficeAce lookup failure does not affect CodeArts")
 })
 
 test("the record officeace-auth wrote is named by the vendor's stable id, never by the phone", async () => {

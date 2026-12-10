@@ -713,19 +713,18 @@ function maskPhone(raw) {
   return `${digits.slice(0, 3)}****${digits.slice(-4)}`
 }
 
-// One phone read per IAM user, re-read after IAM_PHONE_TTL_MS. A failed read
-// is cached too (an empty answer): without that, a card refresh asks IAM again
-// every time, each able to wait the full timeout. Stale entries are dropped
-// past a cap, so the map does not grow for the life of the host.
+// Cache phone reads by provider and IAM user. A refusal with one provider's
+// credentials must not hide the other provider's phone for the same user.
+// Failed reads are cached too so a card refresh doesn't repeatedly wait for IAM.
 const IAM_PHONE_CAP = 1024
 const phoneByIamUser = new Map()
 
-function rememberPhone(iamUserId, phone) {
+function rememberPhone(key, phone) {
   if (phoneByIamUser.size >= IAM_PHONE_CAP) {
     for (const [k, v] of phoneByIamUser) if (Date.now() - v.at >= IAM_PHONE_TTL_MS) phoneByIamUser.delete(k)
     if (phoneByIamUser.size >= IAM_PHONE_CAP * 2) phoneByIamUser.clear()
   }
-  phoneByIamUser.set(iamUserId, { at: Date.now(), phone })
+  phoneByIamUser.set(key, { at: Date.now(), phone })
 }
 
 /**
@@ -734,10 +733,12 @@ function rememberPhone(iamUserId, phone) {
  * no `principal_id`, the call fails, or the answer carries no usable number —
  * a display name must never cost anyone a sign-in.
  */
-async function fetchAccountPhone(cred, fetcher = globalThis.fetch) {
-  const iamUserId = firstOf(profileOf(cred)?.principal_id, profileOf(cred)?.user_id)
+async function fetchAccountPhone(cred, fetcher = globalThis.fetch, provider = PROVIDER) {
+  const profile = profileOf(cred)
+  const iamUserId = firstOf(profile?.principal_id, profile?.user_id)
   if (!iamUserId || !cred?.access_key_id || !cred?.security_token) return ""
-  const hit = phoneByIamUser.get(iamUserId)
+  const key = `${provider}/${iamUserId}`
+  const hit = phoneByIamUser.get(key)
   if (hit && Date.now() - hit.at < IAM_PHONE_TTL_MS) return hit.phone
   try {
     const url = IAM_USER_URL(iamUserId)
@@ -756,15 +757,15 @@ async function fetchAccountPhone(cred, fetcher = globalThis.fetch) {
       signal: AbortSignal.timeout(IAM_TIMEOUT_MS),
     })
     if (!res.ok) {
-      rememberPhone(iamUserId, "")
+      rememberPhone(key, "")
       return ""
     }
     const body = await res.json().catch(() => null)
     const phone = maskPhone(body?.user?.phone)
-    rememberPhone(iamUserId, phone)
+    rememberPhone(key, phone)
     return phone
   } catch {
-    rememberPhone(iamUserId, "")
+    rememberPhone(key, "")
     return ""
   }
 }
@@ -6959,7 +6960,8 @@ export const OfficeAceAuthPlugin = async ({ client, magpie, directory } = {}, op
           if (total && reading.recheckAt) total.display += " · " + recheckLabel(reading.recheckAt)
           // The phone is a display name, so it goes here only — never into the
           // record's `accountId` (see officeAceIdentityOf).
-          const user = firstOf(cred.user_phone, officeAceIdentityOf(cred).accountId)
+          const phone = firstOf(cred.user_phone) || (await fetchAccountPhone(cred, fetcher, OFFICEACE_PROVIDER))
+          const user = phone || officeAceIdentityOf(cred).accountId
           return {
             plan: u.plan || "OfficeAce",
             ...(user ? { user } : {}),
