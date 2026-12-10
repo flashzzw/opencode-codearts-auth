@@ -3269,6 +3269,17 @@ const oaB64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
 const oaRefreshToken = (claims = {}) =>
   `h.${oaB64u({ user_profile: JSON.stringify({ principal_urn: "iam::d1:user:hw1", principal_id: "pid-oa", account_id: "01a1642ad2ae7f93bf6387ad2fc5f09e", ...claims }) })}.s`
 
+/** A fake refresh token whose JWT `exp` is the hard session cap. */
+const oaCapToken = (atMs, claims = {}) => {
+  const profile = {
+    principal_urn: "iam::d1:user:hw1",
+    principal_id: "pid-oa",
+    account_id: "01a1642ad2ae7f93bf6387ad2fc5f09e",
+    ...claims,
+  }
+  return `h.${oaB64u({ user_profile: JSON.stringify(profile), exp: Math.floor(atMs / 1000) })}.s`
+}
+
 const oaIdToken = (sub, preferred_username) => `h.${oaB64u({ sub, preferred_username })}.s`
 const OA_STATE_URL = `${oa.OA_CLAW_BASE}/v1/claw/auth/state`
 const OA_CODE_URL = `${oa.OA_CLAW_BASE}/v1/claw/auth/code?state=S1`
@@ -3330,7 +3341,7 @@ async function officeAceAuthRecord(overrides = {}, identity = "iam::d1:user:hw1"
       type: "oauth",
       access: JSON.stringify(credential),
       refresh,
-      expires: Date.parse("2031-01-01T00:00:00Z"),
+      expires: Date.parse(credential.expiresAt),
       accountId: "189****8051",
       uid: identity,
     },
@@ -6255,7 +6266,7 @@ test("DPoP clock skew (STS5.1804) auto-retries once with server Date-aligned iat
   assert.equal(x.isPermanentRefreshFailure(err), false)
 })
 
-test("dynamic 25% refresh lead and 30-day refresh_expires_at guard", async () => {
+test("dynamic 25% refresh lead and session cap guard", async () => {
   const base = Date.parse("2026-12-01T00:00:00Z")
   // 2h lifetime → 30min lead
   assert.equal(
@@ -6277,8 +6288,8 @@ test("dynamic 25% refresh lead and 30-day refresh_expires_at guard", async () =>
     oa.officeAceRefreshLeadMs({ issued_at: new Date(base).toISOString(), expires_at: new Date(base + 8 * 3600_000).toISOString() }),
     30 * 60_000,
   )
-  // Missing issued_at → default 30min lead
-  assert.equal(oa.officeAceRefreshLeadMs({ expires_at: new Date(base + 2 * 3600_000).toISOString() }), 30 * 60_000)
+  // Missing issued_at → default 10min lead
+  assert.equal(oa.officeAceRefreshLeadMs({ expires_at: new Date(base + 2 * 3600_000).toISOString() }), 10 * 60_000)
 
   // Expired refresh_expires_at fails locally without contacting STS
   const { credential } = await officeAceAuthRecord({
@@ -6294,7 +6305,312 @@ test("dynamic 25% refresh lead and 30-day refresh_expires_at guard", async () =>
   }
   assert.equal(stsCalls, 0)
   assert.equal(err?.signIn, "expired")
-  assert.equal(err?.errorCode, "REFRESH_EXPIRED")
+  assert.equal(err?.errorCode, "SESSION_EXPIRED")
+  assert.match(err?.message ?? "", /30 天会话已于/)
+})
+
+// ---- the 30-day session cap ------------------------------------------------
+
+test("the refresh token's JWT exp is the session cap, whatever its lifetime", () => {
+  const now = Date.parse("2026-12-09T00:00:00Z")
+  for (const life of [36 * 60_000, 4.4 * 3600_000, 28 * 86_400_000, 30 * 86_400_000]) {
+    const at = Math.floor((now + life) / 1000) * 1000
+    const token = oaCapToken(at)
+    assert.equal(x.jwtExpMs(token), at)
+    assert.equal(x.sessionCapOf({ refresh_token: token }), at, `${life} ms token`)
+  }
+  assert.equal(x.jwtExpMs("opaque"), undefined)
+  assert.equal(x.jwtExpMs(`h.${oaB64u({})}.s`), undefined)
+  assert.equal(x.sessionCapOf({ refresh_token: "opaque" }), null)
+  const stored = now + 30 * 86_400_000
+  assert.equal(x.sessionCapOf({ refresh_token: "opaque", refresh_expires_at: new Date(stored).toISOString() }), stored)
+  // The earlier of the two is the cap, never the later.
+  const jwtAt = now + 28 * 86_400_000
+  assert.equal(x.sessionCapOf({ refresh_token: oaCapToken(jwtAt), refresh_expires_at: new Date(stored).toISOString() }), jwtAt)
+})
+
+test("expiresFromCredential never schedules a renewal after the session cap", () => {
+  const now = Date.now()
+  const cap = Math.floor((now + 28 * 86_400_000) / 1000) * 1000
+  const token = oaCapToken(cap)
+  const sts = Math.floor((now + 2 * 3600_000) / 1000) * 1000
+  // STS outlives the cap: the cap is the schedule.
+  assert.equal(x.expiresFromCredential({ expires_at: new Date(now + 365 * 86_400_000).toISOString(), refresh_token: token }), cap)
+  // STS expires first: its expiry is the schedule.
+  assert.equal(x.expiresFromCredential({ expires_at: new Date(sts).toISOString(), refresh_token: token }), sts)
+  assert.equal(x.expiresFromCredential({ expires_at: new Date(sts).toISOString(), refresh_token: "opaque" }), sts)
+  // A stored cap earlier than the JWT still wins over a later STS.
+  const earlier = cap - 86_400_000
+  assert.equal(
+    x.expiresFromCredential({
+      expires_at: new Date(now + 365 * 86_400_000).toISOString(),
+      refresh_token: token,
+      refresh_expires_at: new Date(earlier).toISOString(),
+    }),
+    earlier,
+  )
+})
+
+test("OfficeAce takes the refresh token's JWT cap over the STS response's sliding 30-day TTL", () => {
+  const now = Date.parse("2026-12-01T00:00:00Z")
+  const cap = now + 28 * 86_400_000
+  const token = { refresh_token: oaCapToken(cap), refresh_token_expires_in: 30 * 86_400 }
+  assert.equal(Date.parse(oa.refreshExpiresAtFromToken(token, now)), cap)
+  // No JWT: the response's own TTL is all there is.
+  assert.equal(
+    Date.parse(oa.refreshExpiresAtFromToken({ refresh_token: "opaque", refresh_token_expires_in: 3600 }, now)),
+    now + 3600_000,
+  )
+  // A record written by officeace-auth with the later sliding expiry is read at the JWT cap.
+  const legacy = {
+    access: JSON.stringify({
+      access_key_id: "AK",
+      secret_access_key: "SK",
+      security_token: "ST",
+      refreshToken: oaCapToken(cap),
+      refreshExpiresAt: new Date(now + 30 * 86_400_000).toISOString(),
+    }),
+  }
+  assert.equal(Date.parse(oa.officeAceCredentialOf(legacy).refresh_expires_at), cap)
+})
+
+test("CodeArts auth.refresh spends no STS inside the cap's lead and says SESSION_EXPIRED at it", async () => {
+  x.resetCapWarnings()
+  const now = Date.now()
+  let stsCalls = 0
+  const fetcher = async () => {
+    stsCalls += 1
+    return new Response(stsBody("AK2", oaCapToken(now + 20 * 86_400_000)), { status: 200 })
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: { app: { log: async () => {} } } }, { fetch: fetcher })
+  const credAt = async (capMs, claims = {}) => {
+    const cred = await makeCred()
+    cred.refresh_token = oaCapToken(capMs, claims)
+    cred.refresh_expires_at = new Date(capMs).toISOString()
+    cred.user_phone = "138****8000"
+    return cred
+  }
+
+  // Past the cap: expired, and no token spent.
+  const past = Math.floor((now - 60_000) / 1000) * 1000
+  await assert.rejects(
+    async () => plugin.auth.refresh(makeAuth(await credAt(past))),
+    (e) => e.signIn === "expired" && e.errorCode === "SESSION_EXPIRED" && e.sessionCap === past,
+  )
+  assert.equal(stsCalls, 0)
+
+  // Inside the final 10 minutes: leave the last STS to live to the cap.
+  const soon = Math.floor((now + 5 * 60_000) / 1000) * 1000
+  assert.equal(await plugin.auth.refresh(makeAuth(await credAt(soon))), undefined)
+  assert.equal(stsCalls, 0)
+
+  // Far from the cap: a normal renewal, its new record still scheduled at the cap.
+  const far = Math.floor((now + 20 * 86_400_000) / 1000) * 1000
+  const out = await plugin.auth.refresh(makeAuth(await credAt(far, { principal_urn: "iam::d1:user:hwCapRefresh" })))
+  assert.equal(stsCalls, 1)
+  assert.equal(JSON.parse(out.access).access_key_id, "AK2")
+  assert.equal(out.expires, far)
+  assert.equal(Date.parse(JSON.parse(out.access).refresh_expires_at), far)
+})
+
+test("OfficeAce auth.refresh spends no STS inside the cap's lead and says SESSION_EXPIRED at it", async () => {
+  x.resetCapWarnings()
+  oa.renewalGates.clear()
+  const now = Date.now()
+  const identity = "iam::d1:user:hwOaCapRefresh"
+  const recordAt = async (capMs) => {
+    const { credential, record } = await officeAceAuthRecord({}, identity)
+    const token = oaCapToken(capMs, { principal_urn: identity })
+    credential.refreshToken = token
+    credential.refreshExpiresAt = new Date(capMs).toISOString()
+    return { ...record, access: JSON.stringify(credential), refresh: token, expires: capMs }
+  }
+  let stsCalls = 0
+  const fetcher = async () => {
+    stsCalls += 1
+    return new Response(stsBody("AK-OA", oaCapToken(now + 20 * 86_400_000, { principal_urn: identity })), { status: 200 })
+  }
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+
+  const past = Math.floor((now - 60_000) / 1000) * 1000
+  await assert.rejects(
+    async () => plugin.auth.refresh(await recordAt(past)),
+    (e) => e.signIn === "expired" && e.errorCode === "SESSION_EXPIRED" && e.sessionCap === past,
+  )
+  assert.equal(stsCalls, 0)
+
+  const soon = Math.floor((now + 5 * 60_000) / 1000) * 1000
+  assert.equal(await plugin.auth.refresh(await recordAt(soon)), undefined)
+  assert.equal(stsCalls, 0)
+
+  const far = Math.floor((now + 20 * 86_400_000) / 1000) * 1000
+  const out = await plugin.auth.refresh(await recordAt(far))
+  assert.equal(stsCalls, 1)
+  assert.equal(out.expires, far)
+  assert.equal(x.jwtExpMs(out.refresh), far)
+  assert.equal(JSON.parse(out.access).access, "AK-OA")
+  assert.equal(Date.parse(JSON.parse(out.access).refreshExpiresAt), far)
+})
+
+test("session cap warnings fire once per crossed threshold, and the sign-in cap is logged once", () => {
+  x.resetCapWarnings()
+  const now = Date.parse("2026-12-09T00:00:00Z")
+  const cap = now + 72 * 3600_000
+  const cred = {
+    refresh_token: oaCapToken(cap, { principal_urn: "iam::d1:user:hwCapWarn" }),
+    user_phone: "138****8000",
+  }
+  const logs = []
+  const log = (message, level = "info") => logs.push({ message, level })
+
+  x.warnSessionCap(cred, x.PROVIDER, log, now) // 72h left: the 3-day threshold
+  assert.equal(logs.length, 1)
+  assert.match(logs[0].message, /less than 3 days left/)
+  assert.equal(logs[0].level, "warn")
+  x.warnSessionCap(cred, x.PROVIDER, log, now) // same threshold, once
+  assert.equal(logs.length, 1)
+
+  x.warnSessionCap(cred, x.PROVIDER, log, cap - 3 * 3600_000) // 3h left: the 1-day threshold
+  assert.equal(logs.length, 2)
+  assert.match(logs[1].message, /less than 1 day left/)
+  x.warnSessionCap(cred, x.PROVIDER, log, cap - 30 * 60_000) // 30m left: the 1-hour threshold
+  assert.equal(logs.length, 3)
+  assert.match(logs[2].message, /less than 1 hour left/)
+  x.warnSessionCap(cred, x.PROVIDER, log, cap) // ended, once
+  assert.equal(logs.length, 4)
+  assert.match(logs[3].message, /ended at/)
+  assert.equal(logs[3].level, "error")
+  x.warnSessionCap(cred, x.PROVIDER, log, cap + 1)
+  assert.equal(logs.length, 4)
+
+  x.logSessionCap(cred, x.PROVIDER, log)
+  assert.equal(logs.length, 5)
+  assert.equal(logs[4].level, "info")
+  assert.match(logs[4].message, /signed in; the 30-day session is valid until/)
+  x.logSessionCap(cred, x.PROVIDER, log)
+  assert.equal(logs.length, 5)
+
+  // OfficeAce's own words, with the same dedupe.
+  const oaCred = { refresh_token: oaCapToken(cap, { principal_urn: "iam::d1:user:hwOaCapWarn" }), user_phone: "189****8051" }
+  oa.warnSessionCap(oaCred, oa.OFFICEACE_PROVIDER, log, cap - 30 * 60_000)
+  oa.warnSessionCap(oaCred, oa.OFFICEACE_PROVIDER, log, cap - 29 * 60_000)
+  assert.equal(logs.length, 6)
+  assert.match(logs[5].message, /剩余不足 1 小时/)
+  assert.match(logs[5].message, /北京时间/)
+})
+
+test("SESSION_EXPIRED names the exact session end", () => {
+  const cap = Date.parse("2026-12-09T03:04:05Z")
+  const text = x.sessionCapText(cap)
+  const ca = x.sessionCapError(x.PROVIDER, cap)
+  assert.equal(ca.signIn, "expired")
+  assert.equal(ca.errorCode, "SESSION_EXPIRED")
+  assert.equal(ca.sessionCap, cap)
+  assert.ok(ca.message.includes(text), ca.message)
+  const oaErr = oa.sessionCapError(oa.OFFICEACE_PROVIDER, cap)
+  assert.equal(oaErr.errorCode, "SESSION_EXPIRED")
+  assert.ok(oaErr.message.includes(text), oaErr.message)
+  assert.match(oaErr.message, /30 天会话已于/)
+})
+
+test("expiry correction patches a current record under lock and leaves rotated records alone", async () => {
+  const cap = Math.floor((Date.now() + 86_400_000) / 1000) * 1000
+  const later = cap + 86_400_000
+  const token = oaCapToken(cap)
+  const ca = { ...await makeCred(), refresh_token: token }
+  const { record, credential } = await officeAceAuthRecord()
+  const legacy = { ...credential, refreshToken: token, refreshExpiresAt: new Date(later).toISOString(), extra: "keep" }
+  for (const [provider, snapshot, parse] of [
+    [x.PROVIDER, { ...makeAuth(ca), expires: later }, x.credentialOf],
+    [oa.OFFICEACE_PROVIDER, { ...record, refresh: token, access: JSON.stringify(legacy), expires: later }, oa.officeAceCredentialOf],
+  ]) {
+    let current = { ...snapshot, refresh: "already-rotated" }
+    let writes = 0
+    let locked = false
+    const client = { auth: {
+      lock: async ({ path }, run) => {
+        assert.equal(path.id, provider)
+        locked = true
+        try { await run(current) } finally { locked = false }
+      },
+      set: async ({ body }) => {
+        assert.ok(locked)
+        current = body
+        writes++
+      },
+    } }
+    const correct = () => x.persistCorrectedExpiry(client, snapshot, parse(snapshot), provider)
+    await correct()
+    assert.equal(writes, 0)
+    current = { ...snapshot, extra: "keep" }
+    await correct()
+    await correct()
+    assert.equal(writes, 1)
+    assert.equal(current.extra, "keep")
+    assert.equal(current.expires, cap)
+    if (provider === oa.OFFICEACE_PROVIDER) {
+      assert.equal(JSON.parse(current.access).extra, "keep")
+      assert.equal(Date.parse(JSON.parse(current.access).refreshExpiresAt), cap)
+    }
+    current = snapshot
+    delete client.auth.lock
+    await correct()
+    assert.equal(writes, 1)
+  }
+})
+
+test("both providers renew an expired STS in the last five minutes of a session", async () => {
+  const cap = Date.now() + 300_000
+  const token = oaCapToken(cap)
+  const ca = { ...await makeCred(), refresh_token: token, expires_at: new Date(Date.now() - 1000).toISOString(), user_phone: "138****8000" }
+  for (const create of [CodeArtsAuthPlugin, OfficeAceAuthPlugin]) {
+    let calls = 0
+    const plugin = await create({}, { fetch: async () => {
+      calls++
+      return new Response(stsBody("AK-renewed", token))
+    } })
+    const result = await plugin.auth.refresh(makeAuth(ca))
+    assert.equal(calls, 1)
+    assert.equal(result.expires, x.jwtExpMs(token))
+  }
+})
+
+test("OfficeAce honours a new opaque token's TTL and retains the expiry of a reused token", async () => {
+  const oldExpiry = new Date(Date.now() + 86_400_000).toISOString()
+  const cred = { ...await makeCred(), refresh_token: "opaque-before", refresh_expires_at: oldExpiry }
+  for (const token of ["opaque-after", "opaque-before"]) {
+    const before = Date.now()
+    const next = await oa.renewOfficeAceCredential(cred, async () => Response.json({
+      ...JSON.parse(stsBody("AK-renewed", token)), refresh_token_expires_in: 30 * 86400,
+    }))
+    const expiry = Date.parse(next.refresh_expires_at)
+    if (token === cred.refresh_token) assert.equal(next.refresh_expires_at, oldExpiry)
+    else assert.ok(expiry >= before + 30 * 86_400_000 && expiry <= Date.now() + 30 * 86_400_000)
+  }
+})
+
+test("loaders refuse a capped-out record before making any request", async () => {
+  const past = Math.floor((Date.now() - 60_000) / 1000) * 1000
+  const ca = await makeCred()
+  ca.refresh_token = oaCapToken(past)
+  ca.refresh_expires_at = new Date(past).toISOString()
+  const caPlugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => assert.fail("no request") })
+  await assert.rejects(
+    () => caPlugin.auth.loader(async () => makeAuth(ca)),
+    (e) => e.signIn === "expired" && e.errorCode === "SESSION_EXPIRED",
+  )
+
+  const identity = "iam::d1:user:hwCapLoader"
+  const { credential, record } = await officeAceAuthRecord({}, identity)
+  const token = oaCapToken(past, { principal_urn: identity })
+  credential.refreshToken = token
+  credential.refreshExpiresAt = new Date(past).toISOString()
+  const oaRecord = { ...record, access: JSON.stringify(credential), refresh: token, expires: past }
+  const oaPlugin = await OfficeAceAuthPlugin({ client: {} }, { fetch: async () => assert.fail("no request") })
+  await assert.rejects(
+    () => oaPlugin.auth.loader(async () => oaRecord),
+    (e) => e.signIn === "expired" && e.errorCode === "SESSION_EXPIRED",
+  )
 })
 
 test("OfficeAceRefreshState handles deadTokens fast-fail, consumedTokens reuse, tokenReused, stale rejection safety, and rearm", async () => {

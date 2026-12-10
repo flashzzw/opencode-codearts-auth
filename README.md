@@ -43,11 +43,22 @@ portal's error) fails the sign-in at once.
 
 **Where it is kept:** the whole credential (AK/SK/security token, expiry, refresh token, the
 PKCE verifier and the DPoP private key) is a JSON string in the account's `access` field, in
-magpie's (or OpenCode's) own account store. `auth.refresh` renews it 30 minutes before it
-expires, reusing the same verifier and DPoP key; a stale credential met on a request
+magpie's (or OpenCode's) own account store. `auth.refresh` renews it before the temporary
+credentials expire, reusing the same verifier and DPoP key; a stale credential met on a request
 (`401`, `APIG.0602`) is renewed once and the request sent again. A refresh token is spent once
 per account, however many loaders ask; a renewal that only fails for now (STS unreachable)
 answers `503` and keeps the sign-in, and only one STS turns away for good marks it.
+
+**The 30-day session cap:** Huawei Cloud's refresh token is a JWT whose `exp` is the hard end
+of the sign-in session, about 30 days after a full sign-in. A rotation updates its `iat` and
+`counter` but never moves `exp`, so renewing cannot extend the session. The plugin records that
+time as `refresh_expires_at`, schedules `expires` at the earlier of the STS expiry and the cap,
+and skips scheduled renewal in the final 10 minutes when the current STS lasts until the cap. It logs
+one warning when less than 72 hours, 24 hours and 1 hour remain, and at the cap throws
+`signIn: "expired"` / `SESSION_EXPIRED` with the exact Beijing time; the account must sign in
+with the browser again. An old record whose stored expiry is later than the JWT cap is corrected
+on the next usage, models or loader call on hosts with an account renewal lock. Other hosts save the corrected expiry at normal renewal. The
+plugin cannot extend the cap.
 
 **The card's name:** the account is shown by its **phone number** (`138****8000`, masked the way
 the other magpie cards mask theirs), read once after signing in from Huawei Cloud IAM —
@@ -248,11 +259,13 @@ with the ID token's subject as a fallback.
 **A record is renewed only with its own refresh token.** Routine STS renewal is strictly decoupled
 from the MaaS data plane: it never calls `client-permission-validate`, preserving existing MaaS
 Basic credentials while persisting the freshly rotated single-use refresh token immediately. It
-uses a dynamic refresh lead (25% of STS lifetime, clamped to 10–30 minutes; 30 minutes default),
-tracks the 30-day `refreshExpiresAt`, self-heals `STS5.1804` DPoP clock skew once without marking
-the account expired, and maintains a per-account refresh-token state machine (`deadTokens` vs
-`consumedTokens`, `tokenReused` preservation, automatic `rearm` on re-login) so dead or already
-rotated tokens never cause retry loops. The unit of coordination is the refresh chain: the OAuth
+uses a dynamic refresh lead (25% of STS lifetime, clamped to 10–30 minutes; 10 minutes when
+`issued_at` is absent), tracks the 30-day session through the refresh token's JWT `exp` rather
+than the STS response's sliding 30-day TTL (the JWT is usually about two days earlier), skips scheduled
+rotation in the final 10 minutes when STS covers the cap, self-heals `STS5.1804` DPoP clock skew once
+without marking the account expired, and maintains a per-account refresh-token state machine
+(`deadTokens` vs `consumedTokens`, `tokenReused` preservation, automatic `rearm` on re-login)
+so dead or already rotated tokens never cause retry loops. The unit of coordination is the refresh chain: the OAuth
 client a token was issued to plus the token's lineage (a rotation keeps its parent's, so a record
 still holding the spent token is known to be on the same chain). Each card's record holds its own
 refresh token, from its own sign-in, so it is a chain of its own and spends its own token however
@@ -351,9 +364,14 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
 
 - **登录**：华为云 OAuth（PKCE + DPoP），本机 `127.0.0.1`（端口 ≥ 10000）接收回调，向 STS 换取临时
   AK/SK/security-token；回调只接受精确的 `/oauth/callback` GET，回调不带 code（portal 报错）时立即判定登录失败。完整凭据（含 refresh_token、PKCE verifier、DPoP 私钥）以 JSON 存在账号的
-  `access` 字段里，保存在 magpie / OpenCode 自己的账号存储中；过期前 30 分钟自动续期，请求遇到临时凭据
-  过期时就地续期并重发一次。同一账号的 refresh_token 只用一次；续期只是暂时失败（如 STS 连不上）时返回
+  `access` 字段里，保存在 magpie / OpenCode 自己的账号存储中；在临时凭据过期前自动续期（受下面的 30 天会话硬上限约束），
+  请求遇到临时凭据过期时就地续期并重发一次。同一账号的 refresh_token 只用一次；续期只是暂时失败（如 STS 连不上）时返回
   `503` 并保留登录，只有被 STS 明确拒绝才标记需要重新登录。账号标识取自 refresh_token，重复登录不会多出账号。
+- **30 天会话硬上限**：华为云 refresh token 是 JWT，`exp` 是这次登录会话的硬上限（完整登录后约 30 天）；续期只更新
+  `iat`/`counter`，不会延长 `exp`。插件把该时间记为 `refresh_expires_at`，`expires` 取 STS 到期与 cap 的较早者；
+  最后 10 分钟内，当前 STS 能用到 cap 时跳过计划续期。剩余不足 72 小时、24 小时、1 小时时各写一条预警日志；到 cap 时抛
+  `signIn: "expired"` / `SESSION_EXPIRED` 并给出准确的北京时间，必须用浏览器重新登录。旧记录若存了更晚的滑动过期时间，
+  支持账号续期锁的宿主会在 usage、models 或 loader 下次触达时原地改正，其他宿主在正常续期时保存修正值。插件无法延长这个 cap。
 - **用本机的 CodeArts Agent 登录**（0.3.10 起，#998）：本机装了码道 IDE 且已登录时，多一个登录方式，直接用 IDE 的登录，
   不开浏览器。IDE 把它存在自己的 `state.vscdb`（键 `huaweicloud.codearts-snap`）里：macOS 为
   `~/Library/Application Support/codearts-agent/User/globalStorage/state.vscdb`，Windows 为
@@ -423,7 +441,8 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   手机号只出现在 `usage().user`）。续期不会重命名账号：记录里已有的 `accountId`/`uid` 原样保留（域名 id，或
   `officeace-auth` 0.1.14 存下的手机号），只在该值为空时才补一个。新登录使用厂商的账号 ID，缺失时使用 ID token 的 `sub`。
   常规 STS 续期与数据面彻底解耦：绝不调用 `client-permission-validate`，保留原有 MaaS Basic 凭据并立即返回新轮换的 refresh token；
-  支持 25% 动态提前量（10–30 分钟，默认 30 分钟）、30 天 `refreshExpiresAt` 到期判断、`STS5.1804` DPoP 时钟偏移对齐自动重试（绝不误标登录失效）
+  支持 25% 动态提前量（10–30 分钟；缺少 `issued_at` 时默认 10 分钟）、以 refresh token 的 JWT `exp` 作为 30 天会话硬上限
+  （而不是 STS 响应里会滑动的 30 天 TTL，JWT 通常早约两天）、最后 10 分钟内若 STS 能覆盖会话上限则跳过计划续期、`STS5.1804` DPoP 时钟偏移对齐自动重试（绝不误标登录失效）
   以及按账号区分 `deadTokens`/`consumedTokens` 与 `tokenReused` 的防死链复发状态机（重新登录自动 `rearm`）。
   续期只花**这条记录自己的 refresh token**：协调单位是「refresh chain = 签发它的 OAuth 客户端 + token 的血缘」
   （轮换后的新 token 记在父 token 同一血缘上，仍算同一条链）。

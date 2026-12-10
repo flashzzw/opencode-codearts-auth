@@ -187,11 +187,18 @@ const REQUEST_TIMEOUT_MS = 30_000
 const OAUTH_CALLBACK_TIMEOUT_MS = 180_000
 const MIN_CALLBACK_PORT = 10_000
 
+// The refresh token's own JWT `exp` is a hard 30-day session end: a rotation
+// updates `iat`/`counter`, never `exp`. Inside the last CAP_LEAD_MS of that cap
+// scheduled renewal can be skipped if the STS already covers the session.
+const CAP_LEAD_MS = 10 * 60 * 1000
 // magpie renews this long before the credential expires.
-const REFRESH_LEAD_MS = 30 * 60 * 1000
+const REFRESH_LEAD_MS = CAP_LEAD_MS
 // The loader renews in-band only this close to expiry, well after magpie's own
 // renewal, so the two never spend the one-time refresh token twice.
 const INBAND_REFRESH_LEAD_MS = 2 * 60 * 1000
+// One warning per account, cap and crossed threshold, ascending so the
+// smallest crossed threshold is the one written.
+const CAP_WARN_THRESHOLDS = [60 * 60 * 1000, 24 * 60 * 60 * 1000, 72 * 60 * 60 * 1000]
 
 // The gateway allows 3 concurrent sessions per account; the 4th is answered
 // `TM.00001041` (并发会话数已达上限(3个)) — as an HTTP 400, or as the first event
@@ -595,12 +602,17 @@ async function signRequestHuawei(ak, sk, securityToken, method, urlStr, body, ex
 /** Normalize an STS token response into a persisted CodeArts credential. */
 function credentialFromTokenResponse(token, codeVerifier, keyPair) {
   const c = token?.credentials ?? {}
+  const refreshToken = token?.refresh_token
+  const cap = jwtExpMs(refreshToken)
   return {
     access_key_id: c.access_key_id ?? "",
     secret_access_key: c.secret_access_key ?? "",
     security_token: c.security_token ?? "",
     expires_at: c.expiration ?? "",
-    refresh_token: token?.refresh_token,
+    refresh_token: refreshToken,
+    // The refresh token's JWT `exp` is the hard session end; a rotation keeps
+    // it. Persisted so a record read later can schedule by the cap directly.
+    ...(cap ? { refresh_expires_at: new Date(cap).toISOString() } : {}),
     code_verifier: codeVerifier,
     dpop_private_key_jwk: keyPair.privateKeyJwk,
     // Minted once per sign-in and kept across refreshes: the account's one
@@ -780,11 +792,138 @@ function credentialOf(auth) {
 }
 
 function expiresFromCredential(cred) {
-  if (cred?.expires_at) {
-    const parsed = Date.parse(cred.expires_at)
-    if (!Number.isNaN(parsed)) return parsed
+  const sts = vendorDate(cred?.expires_at)
+  const base = Number.isFinite(sts) ? sts : Date.now() + 86_400_000
+  const cap = sessionCapOf(cred)
+  // magpie renews at `expires - refreshLead`; the cap has to schedule a call
+  // before itself even when the STS outlives it, so both bounds apply.
+  return cap == null ? base : Math.min(base, cap)
+}
+
+/** The `exp` of a JWT-shaped token (seconds → ms), or undefined. */
+function jwtExpMs(token) {
+  if (typeof token !== "string") return undefined
+  const parts = token.split(".")
+  if (parts.length !== 3) return undefined
+  const exp = Number(b64Json(parts[1])?.exp)
+  return Number.isFinite(exp) && exp > 0 ? exp * 1000 : undefined
+}
+
+/**
+ * The hard end of the OAuth session: the refresh token's JWT `exp`, or a stored
+ * `refresh_expires_at` when the token is opaque. Rotation keeps the same `exp`,
+ * so this never moves later; the earlier of the two also corrects records that
+ * once wrote the STS response's sliding 30-day TTL.
+ */
+function sessionCapOf(cred) {
+  const caps = [jwtExpMs(cred?.refresh_token), vendorDate(cred?.refresh_expires_at)]
+    .filter((at) => Number.isFinite(at) && at > 0)
+  return caps.length > 0 ? Math.min(...caps) : null
+}
+
+function stsCoversFinalWindow(cred, cap, now) {
+  return cap - now <= CAP_LEAD_MS && vendorDate(cred.expires_at) >= cap
+}
+
+/** The cap as a Beijing-time string, for logs and sign-in errors. */
+function sessionCapText(cap) {
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    }).format(new Date(cap))
+  } catch {
+    return new Date(cap).toISOString()
   }
-  return Date.now() + 86_400_000
+}
+
+/** The error a hook throws once the 30-day session has ended. */
+function sessionCapError(provider, cap) {
+  const text = sessionCapText(cap)
+  const message = provider === OFFICEACE_PROVIDER
+    ? `OfficeAce：30 天会话已于 ${text}（北京时间）结束，请重新登录`
+    : `CodeArts: the 30-day sign-in session ended at ${text} (Asia/Shanghai); sign in again with the browser`
+  return Object.assign(new Error(message), { signIn: "expired", errorCode: "SESSION_EXPIRED", sessionCap: cap })
+}
+
+const capWarnings = new Map()
+
+function sessionCapSubject(cred, provider) {
+  const raw = provider === OFFICEACE_PROVIDER
+    ? firstOf(cred?.user_phone, officeAceAccountKeyIdentity(cred), cred?.session_id, cred?.access_key_id)
+    : firstOf(cred?.user_phone, accountIdentityOf(cred).name, cred?.session_id, cred?.user_id, accountIdentityOf(cred).id, cred?.access_key_id)
+  const s = String(raw ?? "").trim()
+  if (!s) return "account"
+  return s.length > 12 ? `${s.slice(0, 12)}…` : s
+}
+
+function capWarningKey(cred, provider, cap, suffix) {
+  const identity = provider === OFFICEACE_PROVIDER
+    ? firstOf(officeAceAccountKeyIdentity(cred), cred?.session_id, cred?.access_key_id)
+    : firstOf(accountIdentityOf(cred).id, cred?.session_id, cred?.user_id, cred?.access_key_id)
+  return `${provider}:${identity || sessionCapSubject(cred, provider)}:${cap}:${suffix}`
+}
+
+function capWarningSeen(key) {
+  if (capWarnings.has(key)) return true
+  if (capWarnings.size >= 512) capWarnings.clear()
+  return false
+}
+
+function capThresholdText(threshold, provider) {
+  if (provider === OFFICEACE_PROVIDER) {
+    return threshold >= 86_400_000 ? `${threshold / 86_400_000} 天` : `${threshold / 3_600_000} 小时`
+  }
+  const days = threshold / 86_400_000
+  return days >= 1 ? `${days} day${days > 1 ? "s" : ""}` : "1 hour"
+}
+
+/**
+ * One warning per account, cap and crossed threshold. The host calls
+ * `auth.refresh` about every 1h50m while it keeps a sign-in alive, so the
+ * smallest crossed threshold is written then (the 1h one, at the latest, on
+ * the cap-10min call); usage/models/loader calls can write it sooner. `ended`
+ * is written once when the cap is reached.
+ */
+function warnSessionCap(cred, provider, log, now = Date.now()) {
+  const cap = sessionCapOf(cred)
+  if (cap == null) return
+  const label = sessionCapSubject(cred, provider)
+  const text = sessionCapText(cap)
+  const left = cap - now
+  if (left <= 0) {
+    const key = capWarningKey(cred, provider, cap, "ended")
+    if (capWarningSeen(key)) return
+    capWarnings.set(key, now)
+    log(provider === OFFICEACE_PROVIDER
+      ? `OfficeAce：账号 ${label} 的 30 天会话已于 ${text}（北京时间）结束，请重新登录`
+      : `CodeArts: the 30-day session for ${label} ended at ${text} (Asia/Shanghai); sign in again`, "error")
+    return
+  }
+  const threshold = CAP_WARN_THRESHOLDS.find((t) => left <= t)
+  if (threshold == null) return
+  const key = capWarningKey(cred, provider, cap, String(threshold))
+  if (capWarningSeen(key)) return
+  capWarnings.set(key, now)
+  const leftText = capThresholdText(threshold, provider)
+  log(provider === OFFICEACE_PROVIDER
+    ? `OfficeAce：账号 ${label} 的 30 天会话将于 ${text}（北京时间）结束（剩余不足 ${leftText}），请提前重新登录`
+    : `CodeArts: the 30-day session for ${label} ends at ${text} (Asia/Shanghai), less than ${leftText} left; sign in again before then`, "warn")
+}
+
+/** One info line per sign-in, so the new cap is visible right after signing in. */
+function logSessionCap(cred, provider, log) {
+  const cap = sessionCapOf(cred)
+  if (cap == null) return
+  const key = capWarningKey(cred, provider, cap, "login")
+  if (capWarningSeen(key)) return
+  capWarnings.set(key, Date.now())
+  const label = sessionCapSubject(cred, provider)
+  const text = sessionCapText(cap)
+  log(provider === OFFICEACE_PROVIDER
+    ? `OfficeAce：账号 ${label} 登录成功，30 天会话有效期至 ${text}（北京时间）`
+    : `CodeArts: ${label} signed in; the 30-day session is valid until ${text} (Asia/Shanghai)`, "info")
 }
 
 /** Server clock offset (serverMs - localMs) from an HTTP `Date` header, or null. */
@@ -1024,6 +1163,12 @@ async function refreshCredential(cred, fetcher) {
   })
   const next = credentialFromTokenResponse(token, cred.code_verifier, keyPair)
   if (!next.refresh_token) next.refresh_token = refreshToken
+  // The response may reuse the old token; its JWT `exp` still is the hard cap.
+  if (!next.refresh_expires_at) {
+    const cap = jwtExpMs(next.refresh_token)
+    if (cap) next.refresh_expires_at = new Date(cap).toISOString()
+    else if (cred.refresh_expires_at) next.refresh_expires_at = cred.refresh_expires_at
+  }
   // Preserve non-rotating identity fields a legacy login may have carried, and
   // the session id: it belongs to the account, not to the token.
   for (const k of ["domain_id", "user_id", "user_name", "session_id", "station"]) {
@@ -3717,6 +3862,13 @@ async function checkDesktopCredential(cred, fetcher) {
 
 export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
   const fetcher = typeof options?.fetch === "function" ? options.fetch : fetch
+  const log = (message, level = "info") => {
+    try {
+      client?.app?.log?.({ service: "codearts", level, message })
+    } catch {
+      /* no log channel */
+    }
+  }
   // Tunables (magpie: `magpie plugin options <name> '{…}'`). `maxInflight` can
   // only lower the gate: above 3 the account would pass the vendor's cap.
   const maxInflight = Number.isInteger(options?.maxInflight) && options.maxInflight > 0
@@ -3890,6 +4042,7 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
             // CodeArts sign-in never touches OfficeAce's CLAW permission endpoint,
             // so signing in to CodeArts cannot rotate or disturb an OfficeAce MaaS pair.
             const identified = mainland ? { ...cred, ...(await accountPhoneField(cred, fetcher)) } : cred
+            logSessionCap(identified, PROVIDER, log)
             const identity = accountIdentityOf(identified)
             if (identity.id) noteProviderAccount(PROVIDER, identity.id)
             // `accountId` is the account's identity — the URN, as main
@@ -4039,6 +4192,13 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
           noteProviderEmpty(PROVIDER)
           return provider.models
         }
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, PROVIDER, log, nowMs)
+          if (cap <= nowMs) return provider.models
+        }
+        await persistCorrectedExpiry(client, auth, cred)
         const identity = accountIdentityOf(cred).id
         if (identity) noteProviderAccount(PROVIDER, identity)
         try {
@@ -4063,6 +4223,15 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
       async refresh(auth) {
         const cred = credentialOf(auth)
         if (!cred) return undefined
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, PROVIDER, log, nowMs)
+          if (cap <= nowMs) throw sessionCapError(PROVIDER, cap)
+          // Inside the cap's lead the last STS lives out to the cap; rotating
+          // now would spend the token without moving the session end.
+          if (stsCoversFinalWindow(cred, cap, nowMs)) return undefined
+        }
         const renewed = await renewOnce(cred)
         // A rotation rebuilds the credential: keep the phone, which only the
         // stored one knows (`renewOnce` carries `session_id` itself), and read
@@ -4093,6 +4262,13 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
         let account = await getAuth()
         let cred = credentialOf(account)
         if (!cred?.access_key_id || !cred?.secret_access_key) return {}
+        const nowMs0 = Date.now()
+        const cap0 = sessionCapOf(cred)
+        if (cap0 != null) {
+          warnSessionCap(cred, PROVIDER, log, nowMs0)
+          if (cap0 <= nowMs0) throw sessionCapError(PROVIDER, cap0)
+        }
+        await persistCorrectedExpiry(client, account, cred)
         const identity = accountIdentityOf(cred).id
         if (identity) noteProviderAccount(PROVIDER, identity)
 
@@ -4121,6 +4297,15 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
         }
         const renewCredential = (stale) => {
           if (signInDead) return Promise.resolve(null)
+          const nowMs = Date.now()
+          const cap = sessionCapOf(stale)
+          if (cap != null) {
+            warnSessionCap(stale, PROVIDER, log, nowMs)
+            if (cap <= nowMs) {
+              signInDead = true
+              return Promise.reject(sessionCapError(PROVIDER, cap))
+            }
+          }
           refreshing ??= (async () => {
             const first = await takeStored((s) => s.access_key_id !== stale.access_key_id && !nearExpiry(s))
             if (first.stored) return first.stored
@@ -4158,6 +4343,14 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
           // a renewal whose save failed: saved now, the store still holding
           // the token it spent
           if (unsavedRecords.size) await saveUnsaved(client, PROVIDER, await getAuth().catch(() => null), "codearts")
+          const nowMs = Date.now()
+          const cap = sessionCapOf(cred)
+          if (cap != null) {
+            warnSessionCap(cred, PROVIDER, log, nowMs)
+            if (cap <= nowMs) throw sessionCapError(PROVIDER, cap)
+            // The last STS is valid until the cap: serve it, don't rotate.
+            if (stsCoversFinalWindow(cred, cap, nowMs)) return cred
+          }
           if (signInDead || !nearExpiry(cred)) return cred
           return (await renewCredential(cred)) ?? cred
         }
@@ -4197,6 +4390,13 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
         const auth = await getAuth()
         const cred = credentialOf(auth)
         if (!cred?.access_key_id) return { error: "not signed in", windows: [] }
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, PROVIDER, log, nowMs)
+          if (cap <= nowMs) return { error: sessionCapError(PROVIDER, cap).message, windows: [] }
+        }
+        await persistCorrectedExpiry(client, auth, cred)
         const identity = accountIdentityOf(cred).id
         if (identity) noteProviderAccount(PROVIDER, identity)
         try {
@@ -4237,8 +4437,16 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
       // magpie's own hook: the daily 「每日领取」 check-in (OpenCode ignores it).
       // magpie renews the sign-in before asking, and asks once a Beijing day.
       async checkin(getAuth) {
-        const cred = credentialOf(await getAuth())
+        const auth = await getAuth()
+        const cred = credentialOf(auth)
         if (!cred?.access_key_id) return { outcome: "failed", message: "not signed in" }
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, PROVIDER, log, nowMs)
+          if (cap <= nowMs) return { outcome: "failed", message: sessionCapError(PROVIDER, cap).message }
+        }
+        await persistCorrectedExpiry(client, auth, cred)
         // The international station has no 「每日领取」 (its ops/delivery
         // answers 400 HDN.1000).
         if (stationOf(cred) !== STATIONS.mainland) return { outcome: "inactive", message: "no daily check-in on this station" }
@@ -4312,6 +4520,34 @@ async function persistCredential(client, account, cred) {
   return body
 }
 
+// Only patch a snapshot that still matches under the account's renewal lock.
+async function persistCorrectedExpiry(client, account, cred, provider = PROVIDER) {
+  const cap = sessionCapOf(cred)
+  if (cap == null || !account || typeof client?.auth?.set !== "function") return
+  const expires = expiresFromCredential(cred)
+  const storedExpiry = vendorDate(account.expires)
+  const correctExpires = storedExpiry == null || storedExpiry - expires > 60_000
+  const raw = typeof account.access === "string" ? safeJson(account.access) : account.access
+  const refreshFields = ["refresh_expires_at", "refreshExpiresAt"].filter(
+    (key) => provider === OFFICEACE_PROVIDER && vendorDate(raw?.[key]) - cap > 60_000,
+  )
+  if (!correctExpires && !refreshFields.length) return
+
+  // Without a locked, current record, defer the correction to normal renewal.
+  await inLock(client, provider, async (current) => {
+    if (!current || current.refresh !== account.refresh || current.access !== account.access ||
+        current.expires !== account.expires) return
+    const body = { ...current }
+    if (correctExpires) body.expires = expires
+    if (refreshFields.length) {
+      const patched = { ...raw }
+      for (const key of refreshFields) patched[key] = new Date(cap).toISOString()
+      body.access = typeof current.access === "string" ? JSON.stringify(patched) : patched
+    }
+    await client.auth.set({ path: { id: provider }, body })
+  }).catch(() => undefined)
+}
+
 // for tests (never a plugin: magpie only calls exported functions)
 export const _internal = {
   settleMs: SETTLE_MS, unsavedRecords,
@@ -4324,6 +4560,10 @@ export const _internal = {
   generatePkcePair, generateDpopKeyPair, keyPairFromStoredJwk, signDpopJws,
   buildCanonicalRequest, signRequestHuawei,
   credentialFromTokenResponse, credentialOf, expiresFromCredential, accountIdentityOf, accountSessionIds,
+  jwtExpMs, sessionCapOf, sessionCapError, sessionCapText, warnSessionCap, logSessionCap,
+  capWarnings, resetCapWarnings: () => capWarnings.clear(),
+  CAP_LEAD_MS, CAP_WARN_THRESHOLDS,
+  persistCorrectedExpiry,
   profileOf, looksLikeIdentifier, maskPhone, fetchAccountPhone, accountPhoneField, IAM_HOST, IAM_USER_URL,
   requestToken, exchangeAuthorizationCode, exchangeRefreshToken, refreshCredential,
   readServerClockOffsetMs, normalizeClockOffsetMs, isDpopClockSkewError,
@@ -4411,7 +4651,7 @@ const OA_LOGIN_BACKOFF_MAX_MS = 60_000
 const OA_LOGIN_TIMEOUT_MS = 10 * 60 * 1000
 const OA_RATES_TTL_MS = 20 * 60 * 1000
 const OA_RATES_RETRY_MS = 400
-const OA_REFRESH_LEAD_MS = 30 * 60 * 1000
+const OA_REFRESH_LEAD_MS = CAP_LEAD_MS
 const OA_REFRESH_LEAD_MIN_MS = 10 * 60 * 1000
 const OA_REFRESH_LEAD_MAX_MS = 30 * 60 * 1000
 const OA_REFRESH_TOKEN_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -4613,12 +4853,20 @@ function parseUserNameFromPrincipalUrn(urn) {
   return match?.[1] ? match[1].trim() : ""
 }
 
-function refreshExpiresAtFromToken(token, nowMs = Date.now()) {
+function refreshExpiresAtFromToken(token, nowMs = Date.now(), refreshToken = token?.refresh_token) {
+  const candidates = []
+  // The refresh token is a JWT whose fixed `exp` is the hard session end. The
+  // response's direct field / TTL is a sliding value and must never be later
+  // than it; the earliest candidate wins.
+  const jwt = jwtExpMs(refreshToken)
+  if (jwt) candidates.push(jwt)
   const direct = firstOf(token?.refresh_token_expires_at, token?.refresh_expires_at)
-  if (direct && Number.isFinite(Date.parse(direct))) return new Date(Date.parse(direct)).toISOString()
+  const directMs = vendorDate(direct)
+  if (directMs) candidates.push(directMs)
   const ttlSec = Number(token?.refresh_token_expires_in ?? token?.refresh_expires_in)
-  if (Number.isFinite(ttlSec) && ttlSec > 0) return new Date(nowMs + ttlSec * 1000).toISOString()
-  return new Date(nowMs + OA_REFRESH_TOKEN_FALLBACK_TTL_MS).toISOString()
+  if (Number.isFinite(ttlSec) && ttlSec > 0) candidates.push(nowMs + ttlSec * 1000)
+  if (candidates.length === 0) candidates.push(nowMs + OA_REFRESH_TOKEN_FALLBACK_TTL_MS)
+  return new Date(Math.min(...candidates)).toISOString()
 }
 
 function idTokenClaimsOf(idToken) {
@@ -4667,7 +4915,7 @@ function officeAceCredentialOf(auth) {
   const domain = pick(flat.domain_id, flat.accountId, profile.account_id, profile.domain_id)
   const rawOffset = flat.clock_offset_ms ?? flat.clockOffsetMs
   const clockOffsetMs = typeof rawOffset === "number" && Number.isFinite(rawOffset) ? rawOffset : undefined
-  return {
+  const cred = {
     access_key_id: access,
     secret_access_key: secret,
     security_token: securityToken,
@@ -4693,6 +4941,12 @@ function officeAceCredentialOf(auth) {
     project_id: pick(flat.project_id, flat.projectId),
     oauth_client: pick(flat.oauth_client, flat.oauthClient, codeArtsShape ? "codearts-agent" : OA_AGENTARTS_CLIENT_ID),
   }
+  // A record written by `officeace-auth` may carry the STS response's sliding
+  // 30-day TTL, about two days later than the JWT's fixed cap. Keep the
+  // earlier one in memory and let the next write-back persist it.
+  const cap = sessionCapOf(cred)
+  if (cap != null) cred.refresh_expires_at = new Date(cap).toISOString()
+  return cred
 }
 
 /** Is this credential one this package's own CodeArts sign-in issued? */
@@ -5785,7 +6039,7 @@ function renewSharedCredential(cred, run, client = refreshClientOf(cred)) {
 
 /**
  * Dynamic refresh lead: 25% of STS lifetime clamped to [10 min, 30 min],
- * falling back to `OA_REFRESH_LEAD_MS` (30 min) when `issued_at` is absent.
+ * falling back to `OA_REFRESH_LEAD_MS` (10 min) when `issued_at` is absent.
  */
 function officeAceRefreshLeadMs(cred) {
   const expiresMs = Date.parse(firstOf(cred?.expires_at))
@@ -5803,10 +6057,10 @@ function nearOfficeAceExpiry(cred, nowMs = Date.now()) {
   return Number.isFinite(at) && at - nowMs <= officeAceRefreshLeadMs(cred)
 }
 
-/** Has the 30-day refresh_token itself already expired? */
+/** Has the 30-day session itself already ended? */
 function isOfficeAceRefreshExpired(cred, nowMs = Date.now()) {
-  const at = Date.parse(firstOf(cred?.refresh_expires_at))
-  return Number.isFinite(at) && at <= nowMs
+  const cap = sessionCapOf(cred)
+  return cap != null && cap <= nowMs
 }
 
 /**
@@ -5825,12 +6079,8 @@ async function renewOfficeAceCredential(cred, fetcher = fetch) {
   if (!cred.dpop_private_key_jwk) {
     throw Object.assign(new Error("OfficeAce 凭据无法续期（DPoP 私钥缺失），请重新登录"), { signIn: "expired" })
   }
-  if (isOfficeAceRefreshExpired(cred)) {
-    throw Object.assign(
-      new Error("OfficeAce refresh token 已过期，请重新登录"),
-      { signIn: "expired", errorCode: "REFRESH_EXPIRED" },
-    )
-  }
+  const cap = sessionCapOf(cred)
+  if (cap != null && cap <= Date.now()) throw sessionCapError(OFFICEACE_PROVIDER, cap)
   const keyPair = keyPairFromStoredJwk(cred.dpop_private_key_jwk)
   const client = refreshClientOf(cred)
   let nextClockOffset = cred.clock_offset_ms
@@ -5861,12 +6111,13 @@ async function renewOfficeAceCredential(cred, fetcher = fetch) {
   }
   if (token?.credentials?.project_id) next.project_id = token.credentials.project_id
   const tokenReused = !next.refresh_token || next.refresh_token === cred.refresh_token
-  if (tokenReused) {
-    next.refresh_token = cred.refresh_token
-    next.refresh_expires_at = firstOf(token?.refresh_token_expires_at, token?.refresh_expires_at, cred.refresh_expires_at) || refreshExpiresAtFromToken(token, nowMs)
-  } else {
-    next.refresh_expires_at = refreshExpiresAtFromToken(token, nowMs)
-  }
+  if (tokenReused) next.refresh_token = cred.refresh_token
+  const effectiveToken = firstOf(next.refresh_token, cred.refresh_token)
+  const caps = [
+    vendorDate(refreshExpiresAtFromToken(token, nowMs, effectiveToken)),
+    tokenReused ? sessionCapOf(cred) : jwtExpMs(cred.refresh_token),
+  ].filter((at) => Number.isFinite(at) && at > 0)
+  next.refresh_expires_at = new Date(caps.length > 0 ? Math.min(...caps) : nowMs + OA_REFRESH_TOKEN_FALLBACK_TTL_MS).toISOString()
   if (!next.oauth_client) next.oauth_client = client
   if (typeof nextClockOffset === "number" && Number.isFinite(nextClockOffset)) {
     next.clock_offset_ms = nextClockOffset
@@ -6098,6 +6349,15 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
 
   /** Renew STS with per-account dead/consumed token chain protection. */
   async function renewWithState(cred) {
+    const nowMs = Date.now()
+    const cap = sessionCapOf(cred)
+    if (cap != null) {
+      warnSessionCap(cred, OFFICEACE_PROVIDER, log, nowMs)
+      if (cap <= nowMs) throw sessionCapError(OFFICEACE_PROVIDER, cap)
+      // The last STS lives out to the cap; rotating inside the lead would only
+      // spend the token without moving the session end.
+      if (stsCoversFinalWindow(cred, cap, nowMs)) return null
+    }
     const accountKey = accountKeyOf(cred)
     const initialToken = firstOf(cred?.refresh_token)
     const check = refreshState.preCheck(accountKey, initialToken)
@@ -6232,6 +6492,7 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
               }
               // Single-point persistence: return the record directly to the host
               // instead of writing a duplicate slot via `client.auth.set`.
+              logSessionCap(cred, OFFICEACE_PROVIDER, log)
               return { ...officeAceRecordBody(cred), type: "success" }
             } catch (e) {
               return { type: "failed", error: e?.message ?? String(e) }
@@ -6266,6 +6527,13 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
           noteProviderEmpty(OFFICEACE_PROVIDER)
           return provider.models
         }
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, OFFICEACE_PROVIDER, log, nowMs)
+          if (cap <= nowMs) return provider.models
+        }
+        await persistCorrectedExpiry(client, auth, cred, OFFICEACE_PROVIDER)
         const identity = officeAceAccountKeyIdentity(cred)
         if (identity) noteProviderAccount(OFFICEACE_PROVIDER, identity)
 
@@ -6350,7 +6618,15 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         if (kept) unsavedRecords.delete(auth.refresh)
         const cred = credential(kept ?? auth)
         if (!cred) return undefined
-        const next = kept && !nearOfficeAceExpiry(cred) ? cred : await renewWithState(cred)
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, OFFICEACE_PROVIDER, log, nowMs)
+          if (cap <= nowMs) throw sessionCapError(OFFICEACE_PROVIDER, cap)
+          if (stsCoversFinalWindow(cred, cap, nowMs) && !kept) return undefined
+        }
+        const useKept = kept && (!nearOfficeAceExpiry(cred) || (cap != null && stsCoversFinalWindow(cred, cap, nowMs)))
+        const next = useKept ? cred : await renewWithState(cred)
         if (!next) return undefined
         const body = officeAceRecordBody(next)
         // magpie merges this into the stored record. `accountId` is what the
@@ -6371,6 +6647,13 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         const stored = await getAuth()
         let cred = credential(stored)
         if (!cred) return {}
+        const nowMs0 = Date.now()
+        const cap0 = sessionCapOf(cred)
+        if (cap0 != null) {
+          warnSessionCap(cred, OFFICEACE_PROVIDER, log, nowMs0)
+          if (cap0 <= nowMs0) throw sessionCapError(OFFICEACE_PROVIDER, cap0)
+        }
+        await persistCorrectedExpiry(client, stored, cred, OFFICEACE_PROVIDER)
         const identity = officeAceAccountKeyIdentity(cred)
         if (identity) noteProviderAccount(OFFICEACE_PROVIDER, identity)
 
@@ -6411,6 +6694,12 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
             const freshRecord = await getAuth().catch(() => null)
             if (unsavedRecords.size) await saveUnsaved(client, OFFICEACE_PROVIDER, freshRecord, "officeace")
             const fresh = credential(freshRecord) ?? cred
+            const nowMs = Date.now()
+            const cap = sessionCapOf(fresh)
+            if (cap != null) {
+              warnSessionCap(fresh, OFFICEACE_PROVIDER, log, nowMs)
+              if (cap <= nowMs) throw sessionCapError(OFFICEACE_PROVIDER, cap)
+            }
             return officeAceChatFetch({
               input,
               init,
@@ -6420,6 +6709,12 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
               probeQuota: (activeCred) => probeOfficeAceQuota(activeCred),
               renew: async () => {
                 try {
+                  const renewNowMs = Date.now()
+                  const renewCap = sessionCapOf(fresh)
+                  if (renewCap != null) {
+                    warnSessionCap(fresh, OFFICEACE_PROVIDER, log, renewNowMs)
+                    if (renewCap <= renewNowMs) throw sessionCapError(OFFICEACE_PROVIDER, renewCap)
+                  }
                   const before = oaBasicFingerprint(fresh)
                   // Tier 1: STS triple is still fresh → re-fetch MaaS Basic pair
                   // without spending a single-use STS refresh token.
@@ -6488,8 +6783,16 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
 
       /** The subscription's buckets: plan quotas and activity bonuses. */
       async usage(getAuth) {
-        const cred = credential(await getAuth())
+        const stored = await getAuth()
+        const cred = credential(stored)
         if (!cred) return { error: "未登录", windows: [] }
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, OFFICEACE_PROVIDER, log, nowMs)
+          if (cap <= nowMs) return { error: sessionCapError(OFFICEACE_PROVIDER, cap).message, windows: [] }
+        }
+        await persistCorrectedExpiry(client, stored, cred, OFFICEACE_PROVIDER)
         try {
           const u = await fetchOfficeAceUsage(cred, fetcher)
           const key = accountKeyOf(cred)
@@ -6522,6 +6825,13 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         const stored = await getAuth()
         const cred = credential(stored)
         if (!cred) return { outcome: "failed", message: "未登录" }
+        const nowMs = Date.now()
+        const cap = sessionCapOf(cred)
+        if (cap != null) {
+          warnSessionCap(cred, OFFICEACE_PROVIDER, log, nowMs)
+          if (cap <= nowMs) return { outcome: "failed", message: sessionCapError(OFFICEACE_PROVIDER, cap).message }
+        }
+        await persistCorrectedExpiry(client, stored, cred, OFFICEACE_PROVIDER)
         try {
           let use = cred
           if (nearOfficeAceExpiry(cred) && cred.refresh_token) {
@@ -6571,6 +6881,7 @@ export const _officeace = {
   signOfficeAceV11, oaSdkDate, officeAceSigned, basicAuthorization, isCodeArtsClient,
   renewOfficeAceCredential, renewSharedCredential,
   officeAceRefreshLeadMs, nearOfficeAceExpiry, isOfficeAceRefreshExpired,
+  sessionCapOf, sessionCapError, warnSessionCap, CAP_LEAD_MS,
   createOfficeAceRefreshState,
   accountKeySuffix, recordKeyFor, writeProviderRecord,
   refreshClientOf, refreshChainOf, refreshLineages, lineageOf, linkRotation, rememberLineage,
