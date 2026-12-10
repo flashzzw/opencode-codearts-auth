@@ -1973,6 +1973,140 @@ function errorResponse(status, code, message, extraHeaders = {}) {
   )
 }
 
+// Magpie passes its config directory to hosted plugins. Read only the selected
+// provider's quota-rest setting, so a local recheck never becomes a vendor reset.
+function quotaRecheckAt(directory, id, now) {
+  if (!directory) return undefined
+  try {
+    const { providers } = JSON.parse(fs.readFileSync(path.join(directory, "providers.json"), "utf8"))
+    const p = providers.find((entry) => entry.id === id)
+    if (!p) return undefined
+    const clock = /^(\d{1,2}):([0-5]\d)(Z|([+-])([01]\d|2[0-3]):([0-5]\d))?$/i.exec(p.quotaResetAt ?? "")
+    if (!clock || Number(clock[1]) > 23) return p.quotaRest > 0 ? now + p.quotaRest * 60_000 : undefined
+    const [, hour, minute, zone, sign, zh, zm] = clock
+    if (!zone) {
+      const next = new Date(now)
+      next.setHours(Number(hour), Number(minute), 0, 0)
+      if (+next <= now) next.setDate(next.getDate() + 1)
+      return +next
+    }
+    const offset = sign ? (sign === "-" ? -1 : 1) * (Number(zh) * 60 + Number(zm)) * 60_000 : 0
+    const day = Math.floor((now + offset) / 86_400_000) * 86_400_000
+    const at = day - offset + (Number(hour) * 60 + Number(minute)) * 60_000
+    return at > now ? at : at + 86_400_000
+  } catch {
+    return undefined
+  }
+}
+
+const recheckLabel = (at) =>
+  `下次复查 ${new Date(at + BEIJING_MS).toISOString().slice(0, 16).replace("T", " ")}（北京时间）`
+
+/** One account's one pool. A cleared balance must be read before another chat.
+ * Usage reads can lift a hold early. A claim asks for a fresh reading, and an
+ * older probe finishing after either event can't overwrite it. */
+function quotaBalance(now, nextCheck) {
+  let latest, pending
+  let checked = false
+  let started = 0, applied = 0
+  const exhausted = (code, end) => {
+    const at = now()
+    const resetAt = end > at ? end : undefined
+    const recheckAt = resetAt ? undefined : nextCheck(at)
+    return { state: "exhausted", code, resetAt, recheckAt, due: resetAt ?? recheckAt ?? at + 15_000 }
+  }
+  const startReading = () => {
+    const sequence = ++started
+    return (window, error) => {
+      if (sequence < applied) return latest ?? { state: "unknown" }
+      if (!(window?.limit > 0) || !Number.isFinite(window.amount)) {
+        return { state: error?.status === 401 ? "unauthorized" : "unknown", error }
+      }
+      applied = sequence
+      checked = true
+      latest = window.amount >= window.limit
+        ? { ...exhausted(latest?.code, vendorDate(window.resetsAt)), unit: window.unit }
+        : { state: "available" }
+      return latest
+    }
+  }
+  return {
+    get held() { return latest?.state === "exhausted" },
+    get checked() { return checked && !pending },
+    startReading,
+    refused(code) {
+      applied = ++started
+      latest = latest?.state === "exhausted" ? { ...latest, code } : exhausted(code)
+      return latest
+    },
+    recheck() {
+      applied = ++started
+      checked = false
+      if (latest?.state === "exhausted") latest = { ...latest, due: 0 }
+      pending = undefined
+    },
+    async probe(read) {
+      if (latest?.state === "exhausted" && latest.due > now()) return latest
+      if (pending) return pending
+      const finish = startReading()
+      const task = Promise.resolve().then(read).then(
+        (window) => finish(window),
+        (error) => finish(undefined, error),
+      ).finally(() => {
+        if (pending === task) {
+          checked = true
+          pending = undefined
+        }
+      })
+      pending = task
+      return task
+    },
+  }
+}
+
+function quotaResponse(message, code, timing = {}, fields = {}) {
+  const { resetAt, recheckAt } = timing
+  return Response.json({ error: {
+    type: "usage_limit_reached", code,
+    message: `${message}${recheckAt ? "；" + recheckLabel(recheckAt) : ""}`,
+    ...(resetAt ? { resets_at: Math.ceil(resetAt / 1000) } : {}),
+    ...(recheckAt ? { recheck_at: Math.ceil(recheckAt / 1000) } : {}),
+    ...fields,
+  } }, { status: 429, headers: {
+    "X-Magpie-Sign-In": "kept",
+    ...(resetAt ? { "Retry-After": new Date(resetAt).toUTCString() } : {}),
+  } })
+}
+
+function quotaReadUnavailable() {
+  return errorResponse(503, "", "上次读取的额度已用尽，本次查询暂时无法确认恢复，请稍后复查", { "X-Magpie-Sign-In": "kept" })
+}
+
+function codeArtsQuotaResponse(model, code, timing, daily) {
+  // Magpie also reads the model name from a refusal. A wallet shared by paid
+  // models must leave the account's free models routable (and vice versa).
+  const pool = daily ? "每日免费额度" : timing.unit === "tokens" ? "套餐 token 额度" : timing.resetAt ? "月度套餐积分额度" : "积分额度"
+  return quotaResponse(`模型 ${model} 的${pool}已用尽${code ? `（${code}）` : ""}`, code || "CodeArtsQuotaExhausted", timing)
+}
+
+// Statistics marks the controlling plan window (credit total or token
+// allowance) by leaving aside unset. The daily benefit has its own balance.
+function planBalanceWindow(usage) {
+  return usage.windows.find((w) => !w.aside && w.name !== BENEFIT_WINDOW_LABEL)
+}
+
+async function readCodeArtsBalance(cred, context, daily) {
+  if (daily) {
+    const raw = await signedGet(BENEFIT_BALANCE_URL, cred, context.fetcher)
+    return benefitWindow(safeJson(raw), undefined, context.now?.())
+  }
+  const raw = await signedGet(SNAP_STATISTICS_URL, cred, context.fetcher, SNAP_EXTRA_HEADERS)
+  const usage = usageFromStatistics(safeJson(raw), undefined, {
+    batches: context.state?.batches, station: stationOf(cred), now: context.now?.(),
+  })
+  return planBalanceWindow(usage)
+}
+
 /** A 401 magpie reads as "this sign-in is gone": it marks it and fails over. */
 function signInExpiredResponse(text) {
   const body = text || JSON.stringify({ error: { message: "the sign-in expired; sign in again", type: "authentication_error" } })
@@ -2277,7 +2411,7 @@ async function signedFetch(cred, input, init, context) {
   const chat = prepareChatBody(parsed, { ...context, station: stationOf(cred).id })
   if (chat) body = utf8(JSON.stringify(chat.body))
   const model = upstreamModelId(parsed?.model)
-  let extra = isBenefitModel(model, context.state) ? { maas_type: "benefit" } : undefined
+  let extra = stationOf(cred).opengw && isBenefitModel(model, context.state) ? { maas_type: "benefit" } : undefined
   const signal = init?.signal ?? req?.signal ?? undefined
 
   let active = cred
@@ -2334,6 +2468,15 @@ async function signedFetch(cred, input, init, context) {
     let claimTried = false
     let queueDeadline = 0
     for (let attempt = 0; ; attempt += 1) {
+      // A benefit fallback changes the pool even within the same request.
+      const daily = !!extra
+      const balance = daily ? context.state?.dailyBalance : context.state?.creditBalance
+      const readBalance = () => readCodeArtsBalance(active, context, daily)
+      if (balance && (balance.held || (context.hosted && !balance.checked))) {
+        const prior = await balance.probe(readBalance)
+        if (prior.state === "exhausted") return codeArtsQuotaResponse(model, prior.code, prior, daily)
+        if (balance.held && prior.state !== "available") return quotaReadUnavailable()
+      }
       const res = await send()
       let text
       let code
@@ -2368,6 +2511,20 @@ async function signedFetch(cred, input, init, context) {
         code = errorCodeOf(text)
       }
 
+      // The vendor uses the same code in a 400 and in the first event of a 200.
+      // 4291 on a benefit route needs a full pool reading: a throttle has no daily reset.
+      if (code === "TM.00001050" || (daily && code === "InferHub.4291.200")) {
+        const reading = await balance?.probe(readBalance)
+        if (reading?.state === "exhausted") {
+          balance.refused(code)
+          return codeArtsQuotaResponse(model, code, reading, daily)
+        }
+        if (code === "TM.00001050") {
+          // TM names the credit wallet. A healthy free pool has no daily reset to report.
+          if (daily) return quotaResponse(`模型 ${model} 的请求返回积分额度已用尽（${code}）`, code)
+          return codeArtsQuotaResponse(model, code, balance?.refused(code) ?? {}, false)
+        }
+      }
       if (isBodyTooLarge(text)) return bodyTooLargeResponse(body.length, code)
       if (isOverInferHubLimit(body.length, code || text)) return bodyTooLargeResponse(body.length, code, 10)
       // before the 401/403 rules: a content refusal is never the sign-in
@@ -3136,9 +3293,9 @@ const MONTHLY_CREDIT_METRICS = ["usageTotalPackageCredit", "usageBasicPackageCre
 
 /**
  * The free daily token pool as a window, scoped to the models that draw on it.
- * `aside`: an empty free pool leaves the paid models usable.
+ * A reading with no known member is for display only.
  */
-function benefitWindow(raw, ids = BENEFIT_MODEL_FALLBACK) {
+function benefitWindow(raw, ids = BENEFIT_MODEL_FALLBACK, now = Date.now()) {
   const rec = asRecord(asRecord(raw).result ?? asRecord(raw).data ?? raw)
   const limit = num(rec.daily_token_limit)
   if (limit <= 0) return undefined
@@ -3151,10 +3308,9 @@ function benefitWindow(raw, ids = BENEFIT_MODEL_FALLBACK) {
     limit,
     unit: "tokens",
     // A daily pool: back at the next Beijing midnight.
-    resetsAt: new Date(nextBeijingMidnight()).toISOString(),
+    resetsAt: new Date(nextBeijingMidnight(now)).toISOString(),
     span: 86_400,
-    aside: true,
-    ...(ids.length ? { models: [...ids].sort() } : {}),
+    ...(ids.length ? { models: [...ids].sort() } : { aside: true }),
   }
 }
 
@@ -3218,6 +3374,11 @@ function usageFromStatistics(raw, benefitRaw, { batches, grants, benefitIds, now
   const known = batches ?? grantBatches(grants)
   // The plan's own batch ends when the month's allowance comes back.
   const planEnds = known.filter((b) => b.metric === PACKAGE_TYPE_METRICS.basic && b.expiresAt > now).map((b) => b.expiresAt)
+  // A period end on a gift-only wallet doesn't promise another gift. Older
+  // statistics that give only a total still use the plan's stated period.
+  const parts = metrics.filter((m) => Object.values(PACKAGE_TYPE_METRICS).includes(m?.name))
+  const recurring = planEnds.length > 0 || !parts.length || parts.some((m) =>
+    m.name === PACKAGE_TYPE_METRICS.basic && num(m.package_credit_amount) > 0)
   const reset = planEnds.length ? Math.min(...planEnds) : vendorDate(data.end_date)
   const resetsAt = reset ? new Date(reset).toISOString() : undefined
 
@@ -3232,7 +3393,7 @@ function usageFromStatistics(raw, benefitRaw, { batches, grants, benefitIds, now
     if (limit <= 0 && remain <= 0) continue // empty bucket, nothing to show
     const said = rec.package_credit_expiring_amount
     const w = creditWindow(name, limit, remain, {
-      resetsAt: MONTHLY_CREDIT_METRICS.includes(rec.name) ? resetsAt : undefined,
+      resetsAt: recurring && MONTHLY_CREDIT_METRICS.includes(rec.name) ? resetsAt : undefined,
       expiring: num(said),
     })
     // The vendor's own count of what is about to lapse, as a field (#982).
@@ -3281,7 +3442,12 @@ function usageFromStatistics(raw, benefitRaw, { batches, grants, benefitIds, now
   const tokens = pkg.is_token_package === true ? tokenWindows(metrics, data, station, windows.some((w) => !w.aside)) : []
   windows.push(...tokens)
 
-  const benefit = benefitRaw ? benefitWindow(benefitRaw, benefitIds) : undefined
+  const benefit = benefitRaw ? benefitWindow(benefitRaw, benefitIds, now) : undefined
+  const dailyModels = station.opengw ? benefit?.models ?? benefitIds : undefined
+  if (dailyModels?.length) {
+    const total = windows.find((w) => w.name === totalLabel)
+    if (total) total.notModels = [...dailyModels].sort()
+  }
   if (benefit) windows.push(benefit)
 
   if (windows.length > 0) return { plan: plan || undefined, signIn: "kept", windows }
@@ -3860,7 +4026,7 @@ async function checkDesktopCredential(cred, fetcher) {
 
 // ---- the plugin -------------------------------------------------------------
 
-export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
+export const CodeArtsAuthPlugin = async ({ client, magpie, directory } = {}, options = {}) => {
   const fetcher = typeof options?.fetch === "function" ? options.fetch : fetch
   const log = (message, level = "info") => {
     try {
@@ -3881,6 +4047,7 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
   const ledgerPath = typeof options?.ledgerPath === "string" && options.ledgerPath ? options.ledgerPath : defaultLedgerPath()
   // Test hooks: the clock and the sleep the retry budget runs on.
   const now = typeof options?.now === "function" ? options.now : Date.now
+  const nextCheck = (at) => quotaRecheckAt(magpie && directory, PROVIDER, at)
   const sleep = typeof options?.sleep === "function" ? options.sleep : delay
 
   // Per account, shared by every loader this process runs for it and by
@@ -3895,6 +4062,7 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
     if (!accounts.has(key)) {
       accounts.set(key, {
         gate: createConcurrencyGate(maxInflight), benefit: null, regular: null, noBenefit: new Set(),
+        creditBalance: quotaBalance(now, nextCheck), dailyBalance: quotaBalance(now, nextCheck),
         claim: null, claiming: null, agentId: "", batches: undefined, batchesAt: 0,
         renewing: null, renewed: null, unconfirmed: null,
       })
@@ -4366,6 +4534,7 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
           // The account's own model lists, read at each request (the models
           // hook keeps them current).
           state,
+          hosted: !!magpie,
           now,
           sleep,
           fetcher,
@@ -4401,9 +4570,11 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
         if (identity) noteProviderAccount(PROVIDER, identity)
         try {
           const station = stationOf(cred)
+          const state = await stateOf(cred)
+          const finishCredit = state.creditBalance.startReading()
+          const finishDaily = state.dailyBalance.startReading()
           const text = await signedGet(SNAP_STATISTICS_URL, cred, fetcher, SNAP_EXTRA_HEADERS)
           if (text === undefined) return { error: "CodeArts answered an error", windows: [] }
-          const state = await stateOf(cred)
           // The free pool only once today's benefit is the account's; best
           // effort either way: a credit account without one is normal. A
           // station without opengw has none.
@@ -4417,12 +4588,20 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
             if (read) state.batches = read
             state.batchesAt = Date.now()
           }
-          const usage = usageFromStatistics(safeJson(text), benefitText === undefined ? undefined : safeJson(benefitText), {
+          // A failed free-pool read establishes no membership on its own. A
+          // catalog already read for this account still names its free models.
+          const benefitIds = state.benefit ?? (benefitText === undefined ? undefined : BENEFIT_MODEL_FALLBACK)
+          const usage = usageFromStatistics(safeJson(text), safeJson(benefitText), {
             batches: state.batches,
             grants: readGrants(ledgerPath, await ledgerKey(cred)),
-            benefitIds: state.benefit ? [...state.benefit] : BENEFIT_MODEL_FALLBACK,
+            benefitIds: benefitIds && [...benefitIds].filter((id) => !state.noBenefit.has(id)),
+            now: now(),
             station,
           })
+          const total = planBalanceWindow(usage)
+          const credit = finishCredit(total)
+          if (total && credit.recheckAt) total.display += " · " + recheckLabel(credit.recheckAt)
+          finishDaily(usage.windows.find((w) => w.name === BENEFIT_WINDOW_LABEL))
           // The card names the account by its phone, not by IAM's `hw…` id or
           // its URN — read once here for an account whose credential predates
           // that read (the next refresh stores it).
@@ -4471,6 +4650,7 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
         }
         const newGrants = grants ?? (grant ? [grant] : [])
         if (newGrants.length > 0) {
+          state.creditBalance.recheck()
           // The new batch shows at the next usage read; the ledger keeps it in
           // case the vendor's batch list can't be read.
           state.batchesAt = 0
@@ -5172,7 +5352,7 @@ async function fetchOfficeAceMaasInfo(cred, fetcher = fetch) {
     project_id: firstOf(body?.project_id),
     model_app_key: typeof auth?.model_app_key === "string" ? auth.model_app_key : "",
     model_app_secret: typeof auth?.model_app_secret === "string" ? auth.model_app_secret : "",
-    maas_base_url: typeof info?.model_api_url_base === "string" ? info.model_api_url_base : "",
+    ...(typeof info?.model_api_url_base === "string" ? { maas_base_url: info.model_api_url_base } : {}),
     parsed: body !== null,
   }
 }
@@ -5383,7 +5563,7 @@ function nameOfficeAceBuckets(details) {
  * unexpired buckets participates in routing; package details are `aside`, and
  * expired buckets are folded away without routing amounts.
  */
-async function fetchOfficeAceUsage(cred, fetcher = fetch) {
+async function fetchOfficeAceUsage(cred, fetcher = fetch, nowMs = Date.now()) {
   const r = await officeAceSigned(cred, `${officeAceGatewayOf(cred)}${OA_SUBSCRIPTION_PATH}`, "GET", undefined, fetcher)
   if (!r.ok) {
     const detail = r.text.trim().slice(0, 200)
@@ -5407,7 +5587,6 @@ async function fetchOfficeAceUsage(cred, fetcher = fetch) {
   }
   const windows = []
   const details = []
-  const nowMs = Date.now()
   let plan = ""
   let aggregateAmount = 0
   let aggregateLimit = 0
@@ -5463,17 +5642,21 @@ async function fetchOfficeAceUsage(cred, fetcher = fetch) {
       aggregateLimit += points
       if (remaining > 0 && expiresAt !== undefined) aggregateBatches.push({ left: remaining, expiresAt })
     }
-    details.push({ name: bonus.activity_name ?? "活动奖励", expiresAt, window: officeAceWindow({
+    const window = officeAceWindow({
       name: "",
       used: Math.min(100, Math.round((amount / points) * 100)),
-      resetsAt: expiresAt === undefined ? "" : new Date(expiresAt).toISOString(),
       display: `${round(remaining)} / ${round(points)}`,
       unit: "积分",
       expired,
       aside: true,
       amount,
       limit: points,
-    }) })
+    })
+    if (remaining > 0 && expiresAt !== undefined && !expired) {
+      window.runsOutAt = new Date(expiresAt).toISOString()
+      window.runsOut = round(remaining) || remaining
+    }
+    details.push({ name: bonus.activity_name ?? "活动奖励", expiresAt, window })
   }
   for (const d of nameOfficeAceBuckets(details)) windows.push(d.window)
 
@@ -5487,13 +5670,15 @@ async function fetchOfficeAceUsage(cred, fetcher = fetch) {
     const roundedLimit = round(rawLimit)
     // Keep sub-half-cent values instead of turning the routing denominator
     // into zero. Normal credit values remain rounded to two decimals.
-    const keepRaw = roundedLimit === 0
+    const keepRaw = roundedLimit === 0 || (rawRemaining > 0 && round(rawAmount) >= roundedLimit)
     const limit = keepRaw ? rawLimit : roundedLimit
     const amount = keepRaw ? rawAmount : Math.min(limit, round(rawAmount))
     const remaining = keepRaw ? rawRemaining : round(Math.max(0, limit - amount))
+    const usedPercent = (rawAmount / rawLimit) * 100
+    const roundedPercent = Math.round(usedPercent)
     const total = officeAceWindow({
       name: OA_TOTAL_WINDOW,
-      used: Math.min(100, Math.max(0, Math.round((rawAmount / rawLimit) * 100))),
+      used: rawRemaining > 0 && roundedPercent === 100 ? usedPercent : roundedPercent,
       display: `${remaining} / ${limit}`,
       unit: "积分",
       amount,
@@ -5603,9 +5788,18 @@ function basicAuthorization(cred) {
   return "Basic " + Buffer.from(`${cred.model_app_key}:${cred.model_app_secret}`).toString("base64")
 }
 
-const oaBasicFingerprint = (cred) => `${cred?.model_app_key ?? ""}:${cred?.model_app_secret ?? ""}:${cred?.maas_base_url ?? ""}`
+const oaBasicFingerprint = (cred) => `${cred?.model_app_key ?? ""}:${cred?.model_app_secret ?? ""}:${officeAceMaasBase(cred)}`
 
-const OA_QUOTA_PROBE_TTL_MS = 15_000
+function officeAceQuotaResponse(timing, providerCode = timing?.code, fields = {}) {
+  return quotaResponse(
+    `OfficeAce 积分额度已用尽${providerCode ? `（${providerCode}）` : ""}，等待签到或补充积分`,
+    "OfficeAceQuotaExhausted", timing, {
+      quota_exhausted: true, credential_rejected: false,
+      ...(providerCode ? { provider_code: providerCode } : {}),
+      ...fields,
+    },
+  )
+}
 
 /** Does a parsed `/v1/subscription` response report zero remaining points? */
 function isOfficeAceUsageExhausted(usage) {
@@ -5656,15 +5850,13 @@ function normalizeOfficeAceRenewResult(result, before) {
  */
 async function officeAceChatFetch({ input, init, credential, renew, probeQuota, onSuccess, fetcher = fetch }) {
   const req = input instanceof Request ? input : null
-  const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (req?.url ?? "")
   let body = init?.body
   if (body === undefined && req) body = await req.text()
   body = officeAceStripPrefix(body)
-  const target = `${officeAceMaasBase(credential)}${OA_CHAT_PATH}`
   const signal = init?.signal ?? req?.signal ?? AbortSignal.timeout(OA_TOKEN_TIMEOUT_MS)
 
   const call = (cred) =>
-    fetcher(target, {
+    fetcher(`${officeAceMaasBase(cred)}${OA_CHAT_PATH}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -5755,23 +5947,9 @@ async function officeAceChatFetch({ input, init, credential, renew, probeQuota, 
   // APIG.1009 is surfaced as quota exhaustion (429 + kept), never lapsed sign-in.
   const basicRejectedNow = isOfficeAceBasicRejection(status, said)
   if (basicRejectedNow && (renewal === "unchanged-live" || (renewal === "changed" && probeQuota))) {
-    const probe = probeQuota ? await probeQuota(activeCred) : null
+    const probe = probeQuota ? await probeQuota(activeCred, errorCodeOf(said)) : null
     if (probe?.state === "exhausted") {
-      return Response.json(
-        {
-          error: {
-            type: "insufficient_quota",
-            code: "OfficeAceQuotaExhausted",
-            message:
-              `OfficeAce 积分已用完（上游返回 HTTP ${status}：${said.slice(0, 200)}；登录态有效，请等待每日签到或切换其他账号）`,
-            provider_status: status,
-            credential_rejected: false,
-            quota_exhausted: true,
-            renewal_outcome: renewal,
-          },
-        },
-        { status: 429, headers: { "X-Magpie-Sign-In": "kept" } },
-      )
+      return officeAceQuotaResponse(probe, errorCodeOf(said), { provider_status: status, renewal_outcome: renewal })
     }
     if (probe?.state === "unauthorized") {
       return Response.json(
@@ -5788,9 +5966,9 @@ async function officeAceChatFetch({ input, init, credential, renew, probeQuota, 
         { status: 401, headers: { "X-Magpie-Sign-In": "expired" } },
       )
     }
-    const reason = probe?.state === "error"
+    const reason = probe?.state === "error" || probe?.state === "unknown"
       ? "登录态有效，但余额确认暂不可用且华为 MaaS 拒绝了当前凭据，请稍后重试"
-      : "登录态有效，但华为 MaaS 拒绝了当前 Basic 凭据（未标记登录失效）"
+      : "登录态有效，华为 MaaS 拒绝了当前 Basic 凭据；请在 OfficeAce 官方客户端用同一账号核对此模型"
     return Response.json(
       {
         error: {
@@ -6274,8 +6452,10 @@ async function persistOfficeAceRecord(client, cred, prev) {
  * in through that package are read from where magpie already keeps them
  * (`officeace`, `officeace#xxxxxx`) and nobody signs in again.
  */
-export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
+export const OfficeAceAuthPlugin = async ({ client, magpie, directory } = {}, options = {}) => {
   const fetcher = typeof options?.fetch === "function" ? options.fetch : fetch
+  const now = typeof options?.now === "function" ? options.now : Date.now
+  const nextCheck = (at) => quotaRecheckAt(magpie && directory, OFFICEACE_PROVIDER, at)
   const log = (message, level = "info") => {
     try {
       client?.app?.log?.({ service: "officeace", level, message })
@@ -6285,53 +6465,22 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
   }
   const refreshState = createOfficeAceRefreshState()
   const gatewayHealGates = new Map() // accountKey → Promise
-  const quotaProbeCache = new Map() // accountKey → { at, result } (only caches confirmed exhausted)
-  const quotaProbeGates = new Map() // accountKey → Promise
+  const balances = new Map()
 
   /** This account's credential, as either shape declares it. */
   const credential = (auth) => officeAceCredentialOf(auth)
   const accountKeyOf = (cred) => officeAceAccountKeyIdentity(cred) || cred?.session_id || cred?.access_key_id || ""
-  const clearQuotaProbe = (cred) => {
+  const balanceOf = (cred) => {
     const key = accountKeyOf(cred)
-    if (key) quotaProbeCache.delete(key)
+    if (!key) return quotaBalance(now, nextCheck)
+    if (!balances.has(key)) balances.set(key, quotaBalance(now, nextCheck))
+    return balances.get(key)
   }
-
-  /**
-   * Single-flight on-demand `/v1/subscription` probe to tell whether a live
-   * account's MaaS 401 `APIG.1009` is actually zero-credit exhaustion. Only
-   * confirmed `exhausted` results are cached briefly (cleared on any 2xx chat,
-   * claimed check-in, or non-exhausted usage read); `available` is never
-   * cached so an account that just spent its last points is detected at once.
-   */
   async function probeOfficeAceQuota(cred) {
-    const key = accountKeyOf(cred)
-    if (key) {
-      const hit = quotaProbeCache.get(key)
-      if (hit && Date.now() - hit.at < OA_QUOTA_PROBE_TTL_MS) return hit.result
-      const inFlight = quotaProbeGates.get(key)
-      if (inFlight) return inFlight
-    }
-    const run = async () => {
-      try {
-        const usage = await fetchOfficeAceUsage(cred, fetcher)
-        const exhausted = isOfficeAceUsageExhausted(usage)
-        const result = { state: exhausted ? "exhausted" : "available", usage }
-        if (key) {
-          if (exhausted) quotaProbeCache.set(key, { at: Date.now(), result })
-          else quotaProbeCache.delete(key)
-        }
-        return result
-      } catch (error) {
-        if (error?.status === 401) return { state: "unauthorized", error }
-        return { state: "error", error }
-      }
-    }
-    if (!key) return run()
-    const promise = run().finally(() => {
-      if (quotaProbeGates.get(key) === promise) quotaProbeGates.delete(key)
+    return balanceOf(cred).probe(async () => {
+      const { windows } = await fetchOfficeAceUsage(cred, fetcher, now())
+      return windows.find((w) => w.name === OA_TOTAL_WINDOW)
     })
-    quotaProbeGates.set(key, promise)
-    return promise
   }
   const renewNow = (cred) => renewSharedCredential(cred, () => renewOfficeAceCredential(cred, fetcher))
   // A renewal in a request (chat's 401, the check-in), saved: made under the
@@ -6397,7 +6546,7 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
           ...cred,
           model_app_key: info.model_app_key,
           model_app_secret: info.model_app_secret,
-          ...(info.maas_base_url ? { maas_base_url: info.maas_base_url } : {}),
+          ...(info.maas_base_url !== undefined ? { maas_base_url: info.maas_base_url } : {}),
           ...(info.account_id && !cred.account_id ? { account_id: info.account_id } : {}),
           ...(info.project_id && !cred.project_id ? { project_id: info.project_id } : {}),
           ...(info.principal_id && !cred.user_id ? { user_id: info.principal_id } : {}),
@@ -6700,13 +6849,22 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
               warnSessionCap(fresh, OFFICEACE_PROVIDER, log, nowMs)
               if (cap <= nowMs) throw sessionCapError(OFFICEACE_PROVIDER, cap)
             }
+            const balance = balanceOf(fresh)
+            if (balance.held || (magpie && !balance.checked)) {
+              const reading = await probeOfficeAceQuota(fresh)
+              if (reading.state === "exhausted") return officeAceQuotaResponse(reading)
+              if (balance.held && reading.state !== "available") return quotaReadUnavailable()
+            }
             return officeAceChatFetch({
               input,
               init,
               credential: fresh,
               fetcher,
-              onSuccess: () => clearQuotaProbe(fresh),
-              probeQuota: (activeCred) => probeOfficeAceQuota(activeCred),
+              probeQuota: async (activeCred, code) => {
+                const reading = await probeOfficeAceQuota(activeCred)
+                if (reading.state === "exhausted") balanceOf(activeCred).refused(code)
+                return reading
+              },
               renew: async () => {
                 try {
                   const renewNowMs = Date.now()
@@ -6794,15 +6952,11 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         }
         await persistCorrectedExpiry(client, stored, cred, OFFICEACE_PROVIDER)
         try {
-          const u = await fetchOfficeAceUsage(cred, fetcher)
-          const key = accountKeyOf(cred)
-          if (key) {
-            if (isOfficeAceUsageExhausted(u)) {
-              quotaProbeCache.set(key, { at: Date.now(), result: { state: "exhausted", usage: u } })
-            } else {
-              quotaProbeCache.delete(key)
-            }
-          }
+          const finish = balanceOf(cred).startReading()
+          const u = await fetchOfficeAceUsage(cred, fetcher, now())
+          const total = u.windows.find((w) => w.name === OA_TOTAL_WINDOW)
+          const reading = finish(total)
+          if (total && reading.recheckAt) total.display += " · " + recheckLabel(reading.recheckAt)
           // The phone is a display name, so it goes here only — never into the
           // record's `accountId` (see officeAceIdentityOf).
           const user = firstOf(cred.user_phone, officeAceIdentityOf(cred).accountId)
@@ -6843,7 +6997,7 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
           }
           const result = await officeAceCheckin(use, fetcher)
           if (result.outcome === "claimed") {
-            clearQuotaProbe(use)
+            balanceOf(use).recheck()
             log(`签到：${result.message ?? "已领取"}`)
           }
           return result

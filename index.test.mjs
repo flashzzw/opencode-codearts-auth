@@ -617,7 +617,7 @@ test("usageFromStatistics maps credit metrics to windows with real numbers", () 
   ])
 })
 
-test("usageFromStatistics adds the free daily pool as an aside window for the free models", () => {
+test("usageFromStatistics scopes the daily pool and the credit total to their own models", () => {
   const usage = x.usageFromStatistics(
     { metrics: [{ name: "usageTotalPackageCredit", package_credit_amount: 1000, package_credit_remain: 1000 }] },
     { result: { daily_token_limit: 10_000_000, daily_tokens_used: 2_500_000 } },
@@ -626,8 +626,9 @@ test("usageFromStatistics adds the free daily pool as an aside window for the fr
   assert.equal(free.used, 25)
   assert.equal(free.display, "250.0万 / 1000.0万")
   assert.equal(free.unit, "tokens")
-  assert.equal(free.aside, true)
+  assert.ok(!free.aside)
   assert.ok(free.models.includes("glm-5.3-flash"))
+  assert.deepEqual(usage.windows[0].notModels, free.models)
   assert.equal(x.benefitWindow({ result: {} }), undefined)
 })
 
@@ -5517,20 +5518,25 @@ test("the IDE's file rewritten in one clock tick, at the same size, is read agai
 test("the IDE's write-ahead log rewritten in one clock tick is read again", async () => {
   const first = await ideFixture({ value: ideValue(ideOrigin()), wal: true })
   const second = await ideFixture({ value: ideValue(ideOrigin({ accessKey: "IDEAK2" })), wal: true })
-  const t = new Date(2000000000000)
-  fs.utimesSync(first.file, t, t)
-  fs.utimesSync(`${first.file}-wal`, t, t)
-  const mainBefore = fs.readFileSync(first.file)
-  const walBefore = fs.statSync(`${first.file}-wal`)
-  const read = x.ideReader(first.file)
-  assert.equal((await read()).cred?.access_key_id, "IDEAK1")
+  try {
+    const stamp = new Date(2000000000000)
+    fs.utimesSync(first.file, stamp, stamp)
+    fs.utimesSync(`${first.file}-wal`, stamp, stamp)
+    const mainBefore = fs.readFileSync(first.file)
+    const walBefore = fs.statSync(`${first.file}-wal`)
+    const read = x.ideReader(first.file)
+    assert.equal((await read()).cred?.access_key_id, "IDEAK1")
 
-  fs.copyFileSync(`${second.file}-wal`, `${first.file}-wal`)
-  fs.utimesSync(`${first.file}-wal`, walBefore.atime, walBefore.mtime)
-  assert.deepEqual(fs.readFileSync(first.file), mainBefore, "the main database is unchanged")
-  assert.equal(fs.statSync(`${first.file}-wal`).size, walBefore.size)
-  assert.equal(fs.statSync(`${first.file}-wal`).mtimeMs, walBefore.mtimeMs)
-  assert.equal((await read()).cred?.access_key_id, "IDEAK2")
+    fs.copyFileSync(`${second.file}-wal`, `${first.file}-wal`)
+    fs.utimesSync(`${first.file}-wal`, walBefore.atime, walBefore.mtime)
+    assert.deepEqual(fs.readFileSync(first.file), mainBefore, "the main database is unchanged")
+    assert.equal(fs.statSync(`${first.file}-wal`).size, walBefore.size)
+    assert.equal(fs.statSync(`${first.file}-wal`).mtimeMs, walBefore.mtimeMs)
+    assert.equal((await read()).cred?.access_key_id, "IDEAK2")
+  } finally {
+    first.db.close()
+    second.db.close()
+  }
 })
 
 test("an international account chats, reads and renews on its own station only", async () => {
@@ -6711,7 +6717,7 @@ test("concurrent missing MaaS Basic key healing is single-flight per account", a
 
 // ---- OfficeAce 0-credit APIG.1009 vs true sign-in expiry --------------------
 
-test("OfficeAce 0-credit chat 401 APIG.1009 returns 429 + X-Magpie-Sign-In: kept without spending refresh_token, caches briefly, and clears after check-in", async () => {
+test("OfficeAce 0-credit chat 401 APIG.1009 keeps the sign-in, holds chat and rechecks after check-in", async () => {
   oa.renewalGates.clear()
   const { record } = await officeAceAuthRecord({
     expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
@@ -6767,7 +6773,9 @@ test("OfficeAce 0-credit chat 401 APIG.1009 returns 429 + X-Magpie-Sign-In: kept
   assert.equal(res1.status, 429)
   assert.equal(res1.headers.get("X-Magpie-Sign-In"), "kept")
   const body1 = await res1.json()
-  assert.equal(body1.error.type, "insufficient_quota")
+  assert.equal(body1.error.type, "usage_limit_reached")
+  assert.match(body1.error.message, /额度已用尽/)
+  assert.equal(body1.error.provider_code, "APIG.1009")
   assert.equal(body1.error.code, "OfficeAceQuotaExhausted")
   assert.equal(body1.error.quota_exhausted, true)
   assert.doesNotMatch(body1.error.message, /请重新登录/)
@@ -6775,7 +6783,7 @@ test("OfficeAce 0-credit chat 401 APIG.1009 returns 429 + X-Magpie-Sign-In: kept
   assert.equal(permCalls, 1)
   assert.equal(subCalls, 1)
 
-  // Immediate second 401 reuses the short exhausted probe cache (no extra /v1/subscription hit).
+  // The next request is answered locally while the balance is known to be empty.
   const res2 = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "glm-5.3", messages: [] }),
@@ -6783,6 +6791,7 @@ test("OfficeAce 0-credit chat 401 APIG.1009 returns 429 + X-Magpie-Sign-In: kept
   assert.equal(res2.status, 429)
   assert.equal(res2.headers.get("X-Magpie-Sign-In"), "kept")
   assert.equal(subCalls, 1)
+  assert.equal(permCalls, 1, "a held account never reaches the model gateway again")
 
   // Daily check-in restores credits and clears the exhausted cache.
   const claimed = await plugin.auth.checkin(async () => record)
@@ -6792,6 +6801,179 @@ test("OfficeAce 0-credit chat 401 APIG.1009 returns 429 + X-Magpie-Sign-In: kept
     body: JSON.stringify({ model: "glm-5.3", messages: [] }),
   })
   assert.equal(res3.status, 200)
+  assert.equal(subCalls, 2, "read the credited balance before sending another chat")
+})
+
+test("OfficeAce pairs each Basic credential with its newly supplied gateway", async () => {
+  const first = { model_app_key: "old", model_app_secret: "first", maas_base_url: "https://old.invalid" }
+  const next = { model_app_key: "new", model_app_secret: "second", maas_base_url: "https://new.invalid" }
+  const calls = []
+  const reply = await oa.officeAceChatFetch({
+    credential: first, init: chatInit({ model: "glm-5.3", messages: [] }),
+    renew: async () => ({ outcome: "changed", credential: next }),
+    fetcher: async (url, init) => {
+      calls.push([url, new Headers(init.headers).get("authorization")])
+      return new URL(url).host === "new.invalid" ? Response.json({ ok: true })
+        : Response.json({ error_code: "APIG.1009" }, { status: 401 })
+    },
+  })
+  assert.deepEqual(calls, [first, next].map(c => [
+    c.maas_base_url + "/v2/chat/completions",
+    "Basic " + Buffer.from(c.model_app_key + ":" + c.model_app_secret).toString("base64"),
+  ]))
+  assert.equal(reply.status, 200)
+})
+
+test("OfficeAce waits for the configured balance check, including concurrent cold starts and a failed daily claim", async () => {
+  const directory = fs.mkdtempSync(path.join(ledgerDir, "quota-"))
+  fs.writeFileSync(path.join(directory, "providers.json"), JSON.stringify({
+    providers: [{ id: "officeace", quotaResetAt: "00:10+08:00" }],
+  }))
+  const { record } = await officeAceAuthRecord({}, "iam::d1:user:quotaMidnight")
+  const day = "2026-12-11"
+  const due = Date.parse(day + "T00:10:00+08:00")
+  let time = due - 30 * 60_000
+  let left = 0, reads = 0, chats = 0
+  const { fetcher } = oaFetcher(async (url) => {
+    if (url.includes("/bonus/claim")) return new Response("unavailable", { status: 503 })
+    if (url.endsWith("/v1/subscription")) {
+      reads++
+      await new Promise((r) => setTimeout(r, 20))
+      return Response.json({ skus: [], bonus_skus: [{
+        activity_name: "每日签到有礼", points: 50, current_value: 50 - left,
+        expired_time: "2031-01-01T15:59:59Z",
+      }] })
+    }
+    if (url.endsWith("/v2/chat/completions")) { chats++; return Response.json({ ok: true }) }
+  })
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient(), directory, magpie: {} }, { fetch: fetcher, now: () => time })
+  const get = async () => record
+  const loader = await plugin.auth.loader(get)
+  const chat = () => loader.fetch(CHAT_URL, chatInit({ model: "glm-5.3", messages: [] }))
+  const cold = await Promise.all([chat(), chat(), chat()])
+  for (const res of cold) {
+    assert.equal(res.status, 429)
+    const { error } = await res.json()
+    assert.equal(error.recheck_at, due / 1000)
+    assert.equal(error.resets_at, undefined)
+    assert.match(error.message, /00:10（北京时间）/)
+  }
+  assert.deepEqual([reads, chats], [1, 0])
+  time = due - 4 * 60_000
+  assert.equal((await plugin.auth.checkin(get)).outcome, "failed")
+  assert.equal((await chat()).status, 429)
+  assert.deepEqual([reads, chats], [1, 0])
+  time = due
+  const { error } = await (await chat()).json()
+  assert.equal(error.recheck_at, (due + 86_400_000) / 1000)
+  assert.deepEqual([reads, chats], [2, 0])
+  left = 1
+  const { windows } = await plugin.auth.usage(get)
+  assert.equal(windows[0].amount, 49)
+  assert.equal(windows[1].resetsAt, undefined)
+  assert.equal((await chat()).status, 200)
+  assert.deepEqual([reads, chats], [3, 1])
+})
+
+test("CodeArts holds only daily models until Beijing midnight and checks the new balance before chat", async () => {
+  const midnight = Date.parse("2026-12-11T00:00:00+08:00")
+  let time = midnight - 1000, used = 100
+  let dailyReads = 0
+  const chats = []
+  const cred = await makeCred()
+  const fetcher = async (url, init) => {
+    if (url === x.BENEFIT_BALANCE_URL) {
+      dailyReads++
+      return Response.json({ result: { daily_token_limit: 100, daily_tokens_used: used } })
+    }
+    if (url === x.SNAP_STATISTICS_URL) return Response.json({ metrics: [
+      { name: "usageTotalPackageCredit", package_credit_amount: 80, package_credit_remain: 30 },
+    ] })
+    if (String(url).endsWith("/chat/completions")) {
+      chats.push(JSON.parse(init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : init.body).model)
+      return sseResponse(okStream)
+    }
+    throw new Error("unexpected upstream")
+  }
+  const plugin = await CodeArtsAuthPlugin({ magpie: {} }, { fetch: fetcher, now: () => time })
+  const loader = await plugin.auth.loader(async () => makeAuth(cred))
+  const chat = (model) => loader.fetch(CHAT_URL, chatInit({ model, messages: [] }))
+  const limited = await chat("glm-5.3-flash")
+  assert.equal(limited.status, 429)
+  assert.equal((await limited.json()).error.resets_at, midnight / 1000)
+  assert.equal(Date.parse(limited.headers.get("retry-after")), midnight)
+  const paid = await chat("GLM-5.2")
+  assert.equal(paid.status, 200)
+  await paid.text()
+  assert.equal((await chat("glm-5.3-flash")).status, 429)
+  assert.deepEqual([dailyReads, chats.length], [1, 1])
+  time = midnight
+  used = 0
+  const restored = await chat("glm-5.3-flash")
+  assert.equal(restored.status, 200)
+  await restored.text()
+  assert.deepEqual([dailyReads, chats.length], [2, 2])
+})
+
+test("CodeArts reopens a token-only plan after a balance recheck or an early usage read", async () => {
+  for (const earlyUsage of [false, true]) {
+    let now = Date.parse("2026-12-10T00:00:00Z")
+    let used = 100, chats = 0
+    const reset = now + 60_000
+    const auth = makeAuth({ ...(await makeCred()), station: "international", user_phone: "fixture" })
+    const plugin = await CodeArtsAuthPlugin({}, { now: () => now, fetch: async url => {
+      if (url.endsWith("/statistics/plugin")) return Response.json({
+        package: { is_token_package: true },
+        end_date: new Date(reset).toISOString(),
+        metrics: [{ name: "usageTokenChatMessages", package_token_amount: 100, usage_token_num: used }],
+      })
+      assert.ok(url.endsWith("/chat/completions"))
+      chats++
+      return used === 100 ? Response.json({ error_code: "TM.00001050" }, { status: 400 }) : sseResponse(okStream)
+    } })
+    const getAuth = async () => auth
+    const loader = await plugin.auth.loader(getAuth)
+    const chat = () => loader.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))
+    assert.equal((await chat()).status, 429)
+    assert.equal((await chat()).status, 429)
+    used = 0
+    if (earlyUsage) assert.equal((await plugin.auth.usage(getAuth)).windows[0].amount, 0)
+    else now = reset
+    const response = await chat()
+    assert.equal(response.status, 200)
+    await response.text()
+    assert.equal(chats, 2)
+  }
+})
+
+test("CodeArts identifies TM.00001050 over HTTP and SSE and carries the exhausted plan's reset", async () => {
+  const cred = await makeCred()
+  for (const asStream of [false, true]) {
+    const said = { error_code: "TM.00001050", error_msg: "您的积分已耗尽" }
+    let calls = 0
+    const plugin = await CodeArtsAuthPlugin({}, { fetch: async url => {
+      if (url === x.SNAP_STATISTICS_URL) return Response.json({
+        end_date: "2030-01-01", metrics: [
+          { name: "usageTotalPackageCredit", package_credit_amount: 80, package_credit_remain: 0 },
+          { name: "usageBasicPackageCredit", package_credit_amount: 80, package_credit_remain: 0 },
+        ],
+      })
+      calls++
+      return asStream ? sseResponse(sse(said)) : Response.json(said, { status: 400 })
+    } })
+    const loader = await plugin.auth.loader(async () => makeAuth(cred))
+    for (let turn = 0; turn < 2; turn++) {
+      const res = await loader.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", stream: asStream, messages: [] }))
+      const { error } = await res.json()
+      assert.equal(res.status, 429)
+      assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept")
+      assert.equal(error.type, "usage_limit_reached")
+      assert.equal(error.code, "TM.00001050")
+      assert.match(error.message, /额度已用尽/)
+      assert.equal(error.resets_at, Date.parse("2030-01-01T00:00:00+08:00") / 1000)
+    }
+    assert.equal(calls, 1)
+  }
 })
 
 test("OfficeAce chat 401 APIG.1009 with live STS and remaining credits returns 503 + kept without burning refresh_token", async () => {

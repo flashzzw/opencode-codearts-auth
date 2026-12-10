@@ -1,4 +1,4 @@
-# @magpie-community/opencode-codearts-auth
+# @flashzzw/opencode-codearts-auth
 
 Signs in to **Huawei Cloud** and serves two providers in OpenCode and magpie:
 
@@ -23,7 +23,7 @@ plugin keep working with the OAuth client that issued their refresh token.
 ## Install
 
 ```sh
-magpie plugin add @magpie-community/opencode-codearts-auth
+magpie plugin add @flashzzw/opencode-codearts-auth
 magpie plugin login codearts      # CodeArts; the OfficeAce card signs in separately
 ```
 
@@ -201,9 +201,10 @@ rate), shown as `DeepSeek-V4.1-Flash-1017`, not folded into `DeepSeek-V4.1-Flash
 
 ## Usage and check-in
 
-- Usage: the credit buckets of `snap-manager/v1/statistics/plugin` (only the package total
-  pauses the account; the basic / on-demand / bonus buckets are shown aside) and the free daily
-  token pool.
+- The credit total covers models billed in points. The daily token pool covers the account's
+  free models and resets at midnight in Beijing. Magpie receives HTTP 429 and the known reset
+  time for an exhausted pool, including `TM.00001050` carried in the first event of a stream.
+  A check-in grant's expiry describes when the points expire.
 - When each credit batch expires is read from the CodeArts console's own calls
   (`snap-manager/v1/package/credit/page`, `v1/ops/credit/*`); when those can't be read, the
   plugin falls back to a small ledger of the check-ins it claimed,
@@ -290,9 +291,9 @@ SDK's Bearer header, strips the `officeace/` model prefix, and sends the request
 the account's own credential names (official direct when it names none). On a `401` (or `APIG.1009`
 rejecting the Basic pair), recovery is two-tier: if the STS triple is still fresh, the plugin
 re-fetches the MaaS Basic pair via single-flight `client-permission-validate` without spending an
-STS refresh token; if STS is near/past expiry (or the Basic pair did not change), it renews STS
-and persists the rotated refresh token immediately before attempting to refresh the MaaS pair, and
-retries chat only when the Basic pair actually changed. An account that signed in without opening
+STS refresh token. If STS needs renewal, it persists the rotated refresh token before fetching the
+MaaS credentials again. When the Basic pair or MaaS address changes, chat retries once using the
+new pair and address together. An account that signed in without opening
 MaaS gets a `400` saying so, not an empty Basic header sent upstream.
 
 **Usage and check-in.** Usage, model credit rates and daily check-in use the account's gateway
@@ -303,7 +304,10 @@ bucket remains visible as an `aside` detail. A `.trial` bucket carries no expiry
 invented; an expired bucket is folded away and takes no part in the active total. The total's
 `runsOutAt` is the soonest still-funded bucket to expire, and `runsOut` is the remaining credit
 that expires on that Beijing day. When every bucket has expired, a used-up total remains so the
-account is paused instead of being routed without a limit. The check-in is
+account is paused instead of being routed without a limit. On `APIG.1009`, a confirmed empty
+balance gives HTTP 429 and keeps the sign-in. If points remain and the model gateway keeps
+rejecting the credentials, the plugin reports HTTP 503. Check the same model with the same
+account in the OfficeAce app. The check-in is
 `POST /v1/subscription/bonus/claim` with a JSON body of `{}` once a Beijing day: a 2xx with no
 `bonus_skus` is 「今日已无新增可领」 (`done`), not a failure. An account with no package (`403
 OfficeAce.11020604` 未订购套餐, a new account that never opened the free 「个人体验版」) is
@@ -421,7 +425,8 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   （取自 CodeArts Agent 26.11.200 的 agent kernel），不再带调用方的：华为的 WAF 对 `magpie/<版本>` 一律回
   `403 TM.00000001`「网络繁忙，请稍后重试」。这个 `403` 拒绝的是请求而不是账号，换算为保留登录的 `503`，
   magpie 改问下一个账号或成员，不再显示成要重新登录。
-- **用量与签到**：总积分决定账号是否可用，其余积分桶只做明细；另有每日免费额度窗口。各批积分的到期
+- **用量与签到**：积分模型使用总积分窗口，免费模型使用北京时间零点重置的每日 token 窗口。
+  `TM.00001050` 在普通和流式响应中都报为 429。已知套餐周期会显示重置时间。各批积分的到期
   时间读自码道控制台同一批接口，读不到时退回插件的签到账本 `~/.config/magpie/codearts-checkins.json`
   （这部分仍在用更多账号验证，请以控制台为准）。`auth.checkin` 与客户端「限时福利 → 每日领取」一致
   （插件领取后确认失败的，当天记在签到账本里，下次签到时补确认；客户端本就不确认的 `id: null` 领取不会被确认），
@@ -457,7 +462,8 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
 - **OfficeAce 的请求**：MaaS 要 `Authorization: Basic base64(appKey:appSecret)`，插件把 SDK 的 Bearer 改写掉，
   去掉 `officeace/` 前缀，发到凭据里自带的 MaaS 地址（为空时用官方直连）。`401`（或 `APIG.1009` 拒绝 Basic 凭据）
   采用两级自愈：STS 仍新鲜时先单飞调用 `client-permission-validate` 重拉 MaaS Basic 对子（零消耗 STS `refresh_token`）；
-  若 STS 临期/失效或 Basic 对子未变化，则先续期 STS 并**立即持久化新 `refresh_token`** 再补拉 Basic 对子，**且只有 Basic 对子真的变化时才重发聊天**。已登录但没开通 MaaS 的账号会得到一条说清原因的 `400`，
+  若 STS 临期或失效，则先续期 STS 并**立即持久化新 `refresh_token`** 再补拉 Basic 对子。密钥或网关地址变化时，用更新后的一组密钥和地址重试一次。
+  `APIG.1009` 且查实余额为零时返回 429 并保留登录；若仍有积分且网关持续拒绝凭据，返回 503，可在果办官方客户端用同一账号核对同一模型。已登录但没开通 MaaS 的账号会得到一条说清原因的 `400`，
   不会把空的 Basic 头发给上游。
 - **OfficeAce 的用量与签到**走账号专属网关，积分倍率同样走该网关。记录里的 `model_api_url_base` 为空时回退到
   `https://officeace.cn-southwest-2.huaweicloud-agentarts.com`。`/v1/subscription` 中所有未过期套餐桶（`skus[].quotas`）和活动桶（`bonus_skus`）
@@ -469,6 +475,14 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   没有开通套餐的账号（`403 OfficeAce.11020604` 未订购套餐，即从没开通过免费「个人体验版」的新账号）回答「不符合签到条件」，
   并提示先在果办（OfficeAce）客户端的套餐页免费开通「个人体验版」（¥0），再点「立即签到」。插件不会替用户开通：
   果办客户端也只在用户点套餐页的免费开通按钮时才开通，下单（哪怕 0 元）应由用户自己决定（#1682）。
+- **签到后复查余额**：在 Magpie 中，自动签到若设为北京时间 00:06，可把两张卡的兜底复查设为 00:10。
+  积分用尽时会显示下次复查时间；到点有请求时先查询余额。提前签到或补充积分后，刷新用量即可提前发现到账。
+
+  ```powershell
+  magpie provider quota-rest officeace until 00:10+08:00
+  magpie provider quota-rest codearts until 00:10+08:00
+  ```
+
 - **已知限制**：STS 的 refresh_token 只能用一次。本包的每张卡各自登录、各自持有一条记录与一个 token，所以两张卡
   互不影响；**续期只写被续的那条记录**，因此用户删掉的账号永远不会被写回来（无论它此前有没有被列出/使用过、
   有没有重启）。老 `officeace-auth` 记录同样只按自己的链续期。两个 magpie 进程同时续期同一个账号仍可能撞车，
