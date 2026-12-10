@@ -19,6 +19,7 @@
 // has it carries the same bytes as packages/<name>/opencode2.mjs, and
 // scripts/check.mjs fails when a copy differs.
 
+import { AsyncLocalStorage } from "node:async_hooks"
 import { readFileSync } from "node:fs"
 import * as v1 from "./opencode.mjs"
 
@@ -258,13 +259,10 @@ export function wrapFetch(next, base, options) {
 
 async function setupPlugin(ctx, fn, live) {
   const directory = ctx?.location?.directory ?? process.cwd()
-  // the active account each provider was last read for, and the renewed
-  // auth a plugin saved for it (2.x has no way for a plugin to write a
-  // credential back, so it is kept in the plugin's storage, under the
-  // credential it renews and the token it was renewed from)
-  const current = new Map()
+  // The 1.x auth.set hook receives only a provider ID. Carry the originating
+  // connection through async loader, fetch and model calls to identify it.
+  const owner = new AsyncLocalStorage()
   const saved = new Map()
-  const signingIn = new Map()
   const storeKey = (id, key) => `v1auth/${id}/${key}`
 
   const client = {
@@ -272,15 +270,12 @@ async function setupPlugin(ctx, fn, live) {
       async set(arg) {
         const id = arg?.path?.id
         const body = json(arg?.body)
-        const cur = id && current.get(id)
-        // a sign-in's own saves belong to the credential it is about to
-        // make, not the one that was active when it started
-        if (!cur || !body || signingIn.get(id) > 0) return { data: true }
-        const entry = { fp: cur.fp, auth: body }
-        saved.set(storeKey(id, cur.key), entry)
-        await Promise.resolve()
-          .then(() => ctx.storage?.set?.(storeKey(id, cur.key), entry))
-          .catch(() => {})
+        const account = owner.getStore()
+        // A new sign-in returns its own credential directly to the host.
+        if (!account || account.id !== id || !body) return { data: true }
+        const entry = { fp: account.fp, auth: body }
+        await ctx.storage.set(account.storageKey, entry)
+        saved.set(account.storageKey, entry)
         return { data: true }
       },
       async get() {
@@ -299,34 +294,27 @@ async function setupPlugin(ctx, fn, live) {
   const authID = auth?.provider ? String(auth.provider) : undefined
   const providers = record(cfg.provider)
 
-  // getAuth reads the active account: the credential 2.x holds, or what the
-  // plugin last saved renewing it.
-  const getAuth = async (id) => {
+  const readAccount = async (id) => {
     const connection = await ctx.integration.connection.active(id).catch(() => undefined)
-    if (!connection) {
-      current.delete(id)
-      return undefined
-    }
+    if (!connection) return undefined
     const value = await ctx.integration.connection.resolve(connection).catch(() => undefined)
     const base = authOfValue(value)
-    if (!base) {
-      current.delete(id)
-      return undefined
-    }
+    if (!base) return undefined
     const key = connKey(connection)
     const fp = fingerprint(base)
     // ours: a credential one of this plugin's own sign-ins made
     const ours = value?.type === "oauth" && !!record(value.metadata).v1
-    current.set(id, { key, fp, ours })
     const sk = storeKey(id, key)
-    let entry = saved.get(sk)
-    if (!entry) {
-      entry = await Promise.resolve()
+    if (!saved.has(sk)) {
+      const entry = await Promise.resolve()
         .then(() => ctx.storage?.get?.(sk))
         .catch(() => undefined)
-      if (entry) saved.set(sk, entry)
+      if (entry && !saved.has(sk)) saved.set(sk, entry)
     }
-    return entry && entry.fp === fp && entry.auth ? entry.auth : base
+    return { id, connection, storageKey: sk, fp, ours, auth() {
+      const entry = saved.get(sk)
+      return entry?.fp === fp && entry.auth ? entry.auth : base
+    } }
   }
 
   // the sign-in methods
@@ -336,8 +324,6 @@ async function setupPlugin(ctx, fn, live) {
       const name = a?.name ?? a?.email ?? a?.metadata?.name ?? a?.metadata?.email ?? a?.account
       return typeof name === "string" && name ? name : undefined
     }
-    const begin = () => signingIn.set(authID, (signingIn.get(authID) ?? 0) + 1)
-    const end = () => signingIn.set(authID, Math.max(0, (signingIn.get(authID) ?? 1) - 1))
     const title = record(providers[authID]).name
     // 2.x runs a transform again on every reload, from nothing
     await ctx.integration.transform((editor) => {
@@ -365,42 +351,20 @@ async function setupPlugin(ctx, fn, live) {
           integrationID: authID,
           method: { id: methodID, type: "oauth", label: String(m.label ?? authID), ...(form ? { form } : {}) },
           async authorize(answer) {
-            begin()
-            let ended = false
-            const done = () => {
-              if (!ended) end()
-              ended = true
-            }
-            try {
-              const inputs = Object.fromEntries(Object.entries(record(answer)).map(([k, v]) => [k, String(v)]))
-              const r = await m.authorize(inputs)
-              if (m.type === "api") {
-                done()
-                return { url: "", instructions: "", mode: "auto", callback: Promise.resolve().then(() => credentialOf(methodID, r)) }
+            const inputs = Object.fromEntries(Object.entries(record(answer)).map(([k, v]) => [k, String(v)]))
+            const r = await m.authorize(inputs)
+            if (m.type === "api")
+              return { url: "", instructions: "", mode: "auto", callback: Promise.resolve().then(() => credentialOf(methodID, r)) }
+            if (r?.method === "code")
+              return {
+                url: String(r.url ?? ""),
+                instructions: String(r.instructions ?? ""),
+                mode: "code",
+                callback: async (code) => credentialOf(methodID, await r.callback(code)),
               }
-              if (r?.method === "code")
-                return {
-                  url: String(r.url ?? ""),
-                  instructions: String(r.instructions ?? ""),
-                  mode: "code",
-                  callback: async (code) => {
-                    try {
-                      return credentialOf(methodID, await r.callback(code))
-                    } finally {
-                      done()
-                    }
-                  },
-                }
-              const callback = Promise.resolve()
-                .then(() => r.callback())
-                .then((res) => credentialOf(methodID, res))
-                .finally(done)
-              callback.catch(() => {})
-              return { url: String(r?.url ?? ""), instructions: String(r?.instructions ?? ""), mode: "auto", callback }
-            } catch (e) {
-              done()
-              throw e
-            }
+            const callback = Promise.resolve().then(() => r.callback()).then((res) => credentialOf(methodID, res))
+            callback.catch(() => {})
+            return { url: String(r?.url ?? ""), instructions: String(r?.instructions ?? ""), mode: "auto", callback }
           },
           label,
         })
@@ -412,16 +376,16 @@ async function setupPlugin(ctx, fn, live) {
   // the account changes
   let loaded = null
   const loaderOptions = async (id) => {
+    const account = authID === id ? await readAccount(id) : undefined
+    const a = account?.auth()
     if (id !== authID || typeof auth?.loader !== "function") {
-      const a = authID === id ? await getAuth(id) : undefined
       return { key: a?.type === "api" ? a.key : undefined }
     }
-    const a = await getAuth(id)
     if (!a) return {}
-    const fp = current.get(id)?.key + "\0" + fingerprint(a)
+    const fp = account.storageKey + "\0" + account.fp + "\0" + fingerprint(a)
     if (loaded?.fp !== fp) {
       const p = Promise.resolve()
-        .then(() => auth.loader(() => getAuth(id), providerOf(id)))
+        .then(() => owner.run(account, () => auth.loader(async () => account.auth(), providerOf(id))))
         .then((o) => record(o))
       loaded = { fp, p }
       p.catch(() => {
@@ -430,7 +394,8 @@ async function setupPlugin(ctx, fn, live) {
     }
     const o = await loaded.p
     const key = typeof o.apiKey === "string" && o.apiKey ? o.apiKey : a.type === "api" ? a.key : undefined
-    return { baseURL: o.baseURL, key, headers: o.headers, fetch: o.fetch }
+    const fetch = typeof o.fetch === "function" ? (...args) => owner.run(account, () => o.fetch(...args)) : undefined
+    return { baseURL: o.baseURL, key, headers: o.headers, fetch }
   }
 
   // the providers, with the list the account's own read last gave each
@@ -489,8 +454,7 @@ async function setupPlugin(ctx, fn, live) {
         const opts = evt.options
         if (!opts || opts.__opencode2) return
         if (!listed.has(id)) {
-          await getAuth(id)
-          if (!current.get(id)?.ours) return
+          if (!(await readAccount(id))?.ours) return
         }
         opts.__opencode2 = true
         opts.apiKey = PLACEHOLDER
@@ -516,9 +480,8 @@ async function setupPlugin(ctx, fn, live) {
   // list was never read.
   const lists = new Map()
   const stateOf = async () => {
-    const c = await ctx.integration.connection.active(authID).catch(() => undefined)
-    const a = c ? await getAuth(authID) : undefined
-    return connKey(c) + "\0" + (a ? fingerprint(a) : "")
+    const account = await readAccount(authID)
+    return connKey(account?.connection) + "\0" + (account ? fingerprint(account.auth()) : "")
   }
   const refresh = () => {
     if (refreshing) {
@@ -529,8 +492,9 @@ async function setupPlugin(ctx, fn, live) {
       try {
         if (!authID || !source.has(authID)) return
         const s = source.get(authID)
-        const connection = await ctx.integration.connection.active(authID).catch(() => undefined)
-        const a = connection ? await getAuth(authID) : undefined
+        const account = await readAccount(authID)
+        const connection = account?.connection
+        const a = account?.auth()
         const readingFor = connKey(connection) + "\0" + (a ? fingerprint(a) : "")
         readFor = readingFor
         if (!a || listID !== authID || typeof hooks.provider?.models !== "function") {
@@ -544,7 +508,7 @@ async function setupPlugin(ctx, fn, live) {
         const provider = providerOf(authID)
         let got
         try {
-          got = await hooks.provider.models(provider, { auth: a })
+          got = await owner.run(account, () => hooks.provider.models(provider, { auth: a }))
         } catch {
           got = null
         }
